@@ -1,0 +1,15 @@
+sdkroot=${pcfiledir}/../../../..
+windward_arch=x64
+bindir=${sdkroot}/bin/@MAJOR@
+includedir=${sdkroot}/Include/@MAJOR@
+libdir=${sdkroot}/Lib/@MAJOR@/um/${windward_arch}
+cc=${bindir}/windward-cc
+cxx=${bindir}/windward-c++
+ar=${bindir}/windward-ar
+
+Name: user_std
+Description: Windward x64 application interface
+Version: @VERSION@
+Requires: user-api
+Cflags: --target=x86_64-unknown-leeward-std -I${includedir}/std
+Libs: --target=x86_64-unknown-leeward-std -L${libdir} -luser_std

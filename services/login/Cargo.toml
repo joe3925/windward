@@ -1,0 +1,22 @@
+[package]
+name = "login"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "login"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+embedded-graphics = { version = "0.8", default-features = false }
+user_api.workspace = true
+user_rt.workspace = true
+user_std = { workspace = true, features = ["alloc"] }
+windward_protocol.workspace = true
+
+[lints]
+workspace = true

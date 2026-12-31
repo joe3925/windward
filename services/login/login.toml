@@ -1,0 +1,7 @@
+type = "service"
+name = "login"
+image = "login.exe"
+start = "automatic"
+restart = "always"
+dependencies = ["display", "sessionmgr", "desktopmgr", "auth"]
+directories = ["Login"]

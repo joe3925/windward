@@ -1,0 +1,22 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <TargetPlatformIdentifier>Windward</TargetPlatformIdentifier>
+    <TargetPlatformVersion>$(ApplicationTypeRevision)</TargetPlatformVersion>
+    <TargetOS>Windward</TargetOS>
+    <WindwardInstalledSdkVersion>@VERSION@</WindwardInstalledSdkVersion>
+    <TargetOSAndVersion>Windward $(WindwardInstalledSdkVersion)</TargetOSAndVersion>
+    <DefaultPlatformToolset>Windward</DefaultPlatformToolset>
+    <PlatformArchitecture>64</PlatformArchitecture>
+    <PlatformTarget>$(Platform)</PlatformTarget>
+    <PlatformShortName Condition="'$(Platform)'=='x64'">x86_64</PlatformShortName>
+    <PlatformShortName Condition="'$(Platform)'=='ARM64'">aarch64</PlatformShortName>
+    <PlatformNativeArch>$(PlatformShortName)</PlatformNativeArch>
+    <WindwardArchitecture>$(Platform.ToLowerInvariant())</WindwardArchitecture>
+    <WindwardRuntime Condition="'$(WindwardRuntime)'==''">std</WindwardRuntime>
+    <ToolsetISenseIdentifier>Clang</ToolsetISenseIdentifier>
+    <ISensePlatform>$(PlatformShortName)</ISensePlatform>
+    <UseVCTools>false</UseVCTools>
+    <UseDefaultPropertyPageSchemas>false</UseDefaultPropertyPageSchemas>
+    <UseDefaultProjectTools>false</UseDefaultProjectTools>
+  </PropertyGroup>
+</Project>

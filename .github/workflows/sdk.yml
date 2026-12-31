@@ -1,0 +1,62 @@
+name: Windward SDK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - sdk/Cargo.toml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: SDK installer (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            host: windows-x64
+          - runner: macos-15
+            host: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: windward
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
+          repository: joe3925/rustOS
+          path: rustOS
+          persist-credentials: false
+
+      - name: Select Windows LLVM
+        if: runner.os == 'Windows'
+        run: |
+          dotnet --version
+          Join-Path $env:ProgramFiles 'LLVM\bin' >> $env:GITHUB_PATH
+
+      - name: Install Apple Silicon LLVM and LLD
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm lld
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Build SDK for x64 and ARM64 applications
+        working-directory: windward
+        env:
+          LEEWARD_SOURCE: ${{ github.workspace }}/rustOS
+        run: cargo sdk --locked
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sdk-${{ matrix.host }}
+          path: windward/target/release/WindwardSDK-*-${{ matrix.host }}.*
+          compression-level: 0
+          if-no-files-found: error

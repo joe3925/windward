@@ -1,0 +1,9 @@
+[alias]
+leeward = "leeward-build --workspace --exclude windward-sdk --exclude windward-xtask"
+xtask = "run --release -p windward-xtask --"
+leeward-build = "build --config .cargo/leeward.toml -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem"
+sdk = "run --release -p windward-sdk"
+
+[patch."https://github.com/joe3925/rustOS"]
+user_api = { path = "../rustOS/libs/user/user_api" }
+registry_format = { path = "../rustOS/libs/registry_format" }

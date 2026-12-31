@@ -1,0 +1,27 @@
+[package]
+name = "windward-xtask"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "windward-xtask"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
+fscommon = "0.1.1"
+gpt = "3"
+object = { version = "0.39.1", default-features = false, features = ["read_core", "pe"] }
+registry_format.workspace = true
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "0.9.12"
+user_api.workspace = true
+windward_util.workspace = true
+
+[lints]
+workspace = true

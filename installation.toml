@@ -1,0 +1,21 @@
+apps = []
+
+[[services]]
+manifest = "services/display/display.toml"
+package = "display"
+
+[[services]]
+manifest = "services/sessionmgr/sessionmgr.toml"
+package = "sessionmgr"
+
+[[services]]
+manifest = "services/desktopmgr/desktopmgr.toml"
+package = "desktopmgr"
+
+[[services]]
+manifest = "services/auth/auth.toml"
+package = "auth"
+
+[[services]]
+manifest = "services/login/login.toml"
+package = "login"

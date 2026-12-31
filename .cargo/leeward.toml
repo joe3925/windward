@@ -1,0 +1,14 @@
+[build]
+target = "host-tuple"
+rustflags = [
+    "--cfg", "leeward",
+    "-C", "linker=rust-lld",
+    "-C", "link-arg=/nodefaultlib",
+    "-C", "link-arg=/subsystem:native",
+    "-C", "link-arg=/heap:67108864",
+    "-C", "link-arg=/dynamicbase",
+    "-C", "link-arg=/fixed:no",
+]
+
+[profile.dev.package.compiler_builtins]
+opt-level = 2

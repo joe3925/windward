@@ -1,0 +1,7 @@
+type = "service"
+name = "desktopmgr"
+image = "desktopmgr.exe"
+start = "automatic"
+restart = "always"
+dependencies = ["display", "sessionmgr"]
+directories = ["DesktopManager"]

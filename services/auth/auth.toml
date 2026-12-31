@@ -1,0 +1,7 @@
+type = "service"
+name = "auth"
+image = "auth.exe"
+start = "automatic"
+restart = "always"
+dependencies = ["sessionmgr", "desktopmgr"]
+directories = ["Authentication"]

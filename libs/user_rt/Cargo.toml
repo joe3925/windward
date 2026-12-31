@@ -1,0 +1,20 @@
+[package]
+name = "user_rt"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["process-heap", "exceptions"]
+process-heap = ["dep:user_std", "user_std/alloc"]
+exceptions = ["dep:user_std"]
+
+[dependencies]
+user_api.workspace = true
+
+[target.'cfg(any(not(target_os = "leeward"), target_env = "std"))'.dependencies]
+user_std = { workspace = true, optional = true }
+
+[lints]
+workspace = true

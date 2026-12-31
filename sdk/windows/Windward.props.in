@@ -1,0 +1,7 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <WindwardSdkVersionOptions>$(WindwardSdkVersionOptions);@MAJOR@.x</WindwardSdkVersionOptions>
+    <WindwardSdkMajor Condition="'$(WindwardSdkVersion)'=='@MAJOR@.x'">@MAJOR@</WindwardSdkMajor>
+    <WindwardLatestSdkMajor Condition="'$(WindwardLatestSdkMajor)'=='' or '@MAJOR@' &gt; '$(WindwardLatestSdkMajor)'">@MAJOR@</WindwardLatestSdkMajor>
+  </PropertyGroup>
+</Project>

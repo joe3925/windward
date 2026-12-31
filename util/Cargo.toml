@@ -1,0 +1,17 @@
+[package]
+name = "windward_util"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+object = { version = "0.39.1", default-features = false, features = ["read_core", "pe"] }
+registry_format.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+toml = { version = "0.9.12", default-features = false, features = ["parse", "serde"] }
+user_api.workspace = true
+user_std_abi.workspace = true
+
+[lints]
+workspace = true

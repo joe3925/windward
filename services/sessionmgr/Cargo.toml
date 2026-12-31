@@ -1,0 +1,22 @@
+[package]
+name = "sessionmgr"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sessionmgr"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+registry_format.workspace = true
+user_api.workspace = true
+user_rt.workspace = true
+user_std = { workspace = true, features = ["alloc"] }
+windward_protocol.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "windward-sdk"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "windward-sdk-builder"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+uuid = { version = "1", default-features = false, features = ["v5"] }
+
+[lints]
+workspace = true

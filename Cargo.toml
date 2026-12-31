@@ -1,0 +1,44 @@
+[workspace]
+members = [
+    "init",
+    "installer",
+    "libs/protocol",
+    "libs/user_rt",
+    "libs/user_std",
+    "libs/user_std/abi",
+    "libs/user_std/dll",
+    "sdk",
+    "services/auth",
+    "services/desktopmgr",
+    "services/display",
+    "services/login",
+    "services/sessionmgr",
+    "tooling/xtask",
+    "util",
+]
+default-members = ["libs/user_rt", "libs/user_std"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/joe3925/windward"
+publish = false
+
+[workspace.dependencies]
+registry_format = { git = "https://github.com/joe3925/rustOS", rev = "daa7ec7b829243a83a3f346d4c88485aa4d8ca0e" }
+user_rt = { path = "libs/user_rt" }
+windward_protocol = { path = "libs/protocol" }
+windward_util = { path = "util" }
+user_api = { git = "https://github.com/joe3925/rustOS", rev = "daa7ec7b829243a83a3f346d4c88485aa4d8ca0e", default-features = false }
+user_std_abi = { path = "libs/user_std/abi" }
+user_std = { path = "libs/user_std", default-features = false }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(leeward)', 'cfg(target_os, values("leeward"))', 'cfg(target_env, values("std"))'] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

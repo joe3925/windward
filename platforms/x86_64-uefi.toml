@@ -1,0 +1,22 @@
+schema = 1
+id = "x86_64-uefi"
+
+[kernel]
+manifest = "../../rustOS/kernel/Cargo.toml"
+package = "kernel"
+binary = "kernel"
+target = "../../rustOS/x86_64-leeward-kernel.json"
+import_library_machine = "X64"
+
+[drivers]
+target = "../../rustOS/drivers/x86_64-leeward-driver.json"
+
+package_catalog = "../../rustOS/platforms/common/drivers.toml"
+package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "ide", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "i8042", "virtio"]
+
+[bootloader]
+manifest = "../../rustOS/boot/bootloader/Cargo.toml"
+package = "leeward-bootloader"
+binary = "leeward-bootloader"
+target = "x86_64-unknown-uefi"
+output = "boot.img"

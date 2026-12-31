@@ -1,0 +1,14 @@
+sdkroot=${pcfiledir}/../../../..
+windward_arch=arm64
+bindir=${sdkroot}/bin/@MAJOR@
+includedir=${sdkroot}/Include/@MAJOR@
+libdir=${sdkroot}/Lib/@MAJOR@/um/${windward_arch}
+cc=${bindir}/windward-cc
+cxx=${bindir}/windward-c++
+ar=${bindir}/windward-ar
+
+Name: User API
+Description: Leeward arm64 userspace API
+Version: @VERSION@
+Cflags: --arch=${windward_arch} -I${includedir}/shared -I${includedir}/um
+Libs: --arch=${windward_arch} -L${libdir} -luser_api

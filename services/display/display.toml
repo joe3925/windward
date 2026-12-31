@@ -1,0 +1,9 @@
+type = "service"
+name = "display"
+image = "display.exe"
+start = "automatic"
+restart = "always"
+directories = ["Display"]
+
+[devices]
+"leeward.display.monitor" = ["observe", "configure", "acquire-memory"]

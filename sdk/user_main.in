@@ -1,0 +1,16 @@
+#ifdef __LEEWARD_STD__
+#include <user_std.h>
+
+int main(void) {
+    return 0;
+}
+#else
+#include <user_api.h>
+
+void start(const ProcessStartup *startup) {
+    if (!startup || startup->version != PROCESS_STARTUP_VERSION) {
+        process_exit(1);
+    }
+    process_exit(0);
+}
+#endif

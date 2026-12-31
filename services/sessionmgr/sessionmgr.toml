@@ -1,0 +1,12 @@
+type = "service"
+name = "sessionmgr"
+image = "sessionmgr.exe"
+start = "automatic"
+restart = "always"
+dependencies = ["display"]
+directories = ["SessionManager", "Sessions"]
+privileges = ["launch"]
+
+[parameters]
+WorkingDirectory = 'C:\'
+MaxProcesses = 256

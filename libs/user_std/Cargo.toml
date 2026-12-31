@@ -1,0 +1,21 @@
+[package]
+name = "user_std"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[dependencies]
+user_api.workspace = true
+user_std_abi.workspace = true
+
+[build-dependencies]
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[lints]
+workspace = true
