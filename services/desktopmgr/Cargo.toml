@@ -12,6 +12,8 @@ test = false
 bench = false
 
 [dependencies]
+registry_format.workspace = true
+spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
 user_api.workspace = true
 user_rt.workspace = true
 user_std = { workspace = true, features = ["alloc"] }

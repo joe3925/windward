@@ -19,7 +19,6 @@ fn main() {
             .args([
                 "metadata",
                 "--format-version=1",
-                "--offline",
                 "--locked",
                 "--filter-platform",
                 &target,

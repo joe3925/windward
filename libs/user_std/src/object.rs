@@ -7,14 +7,12 @@ use alloc::string::String;
 use core::str::from_utf8;
 use user_api::Handle;
 #[cfg(feature = "alloc")]
-use user_api::message::MessageQueue;
+use user_api::message::{MessageQueue, QueueConfig};
 use user_api::object::ObjectRights;
 #[cfg(feature = "alloc")]
 use user_api::object::{ObjectTag, Principal};
 #[cfg(feature = "alloc")]
 use user_api::process;
-#[cfg(feature = "alloc")]
-use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_api::user_types::object::QueueOwner;
 use user_api::user_types::status::is_err;
 
@@ -124,23 +122,23 @@ impl Endpoint {
         self,
         session: u64,
         recipient: Principal<'_>,
+        config: QueueConfig,
     ) -> Result<MessageQueue, Box<dyn core::error::Error>> {
         let path = self.path(session)?;
         let (parent, name) = path.rsplit_once('\\').ok_or(Error::InvalidData)?;
         let directory = Handle::open(parent, ObjectTag::Directory, ObjectRights::CREATE_CHILD)?;
-        let capacity = if self == Self::SessionLaunch {
-            MAX_MESSAGE_BYTES
-        } else {
-            65536
-        };
-        let queue = if matches!(self, Self::SessionLaunch | Self::WindowManager) {
-            MessageQueue::create(128, capacity)?
-        } else {
-            MessageQueue::create_named(&process::objects()?, name, 128, capacity)?
-        };
+        let queue = MessageQueue::create(config)?;
+        if !matches!(self, Self::SessionLaunch | Self::WindowManager) {
+            process::objects()?.publish(name, queue.handle(), Principal::CurrentProcess)?;
+        }
         directory.publish(name, queue.handle(), recipient)?;
         Ok(queue)
     }
+}
+
+#[cfg(feature = "alloc")]
+pub fn input_path() -> Result<String, Error> {
+    resolve(abi::OBJECT_INPUT, 0, abi::OBJECT_PATH)
 }
 
 #[cfg(feature = "alloc")]

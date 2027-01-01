@@ -216,10 +216,10 @@ fn apply_services(root: &Path, packages: Vec<Service>, mode: Mode) -> Result<(),
         Ok(())
     };
     let result = (|| -> Result<(), Box<dyn Error>> {
-        let destination = if system.join("services").is_dir() {
-            system.join("services")
-        } else {
+        let destination = if system.join("Services").is_dir() && !system.join("services").is_dir() {
             system.join("Services")
+        } else {
+            system.join("services")
         };
         for (source, filename) in copies {
             let bytes = read_limited(&source, MAX_IMAGE)?;

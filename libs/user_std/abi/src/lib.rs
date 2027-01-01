@@ -78,6 +78,7 @@ pub const QUEUE_LOGIN: u32 = 113;
 
 pub const OBJECT_MONITOR_MANAGER: u32 = 201;
 pub const OBJECT_PROGRAM: u32 = 202;
+pub const OBJECT_INPUT: u32 = 203;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

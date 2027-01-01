@@ -12,7 +12,7 @@ use core::str::from_utf8;
 use core::time::Duration;
 use user_api::Handle;
 use user_api::io::{BlockingQueue, Completion, IoDomain, Operation};
-use user_api::message::{Message, MessageQueue};
+use user_api::message::{Message, MessageQueue, QueueConfig};
 use user_api::object::{ObjectRights, Principal};
 use user_api::process::{self, Child, ExitReason, Launch, STARTUP_INITIAL};
 use user_api::security::{Privileges, create_context};
@@ -287,8 +287,8 @@ fn run(startup: Startup<'_>) -> Result<()> {
     let init = directory.create_directory(&Directory::Init.name()?)?;
     init.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
     let group = create_context("init.exe", Privileges::empty(), &[], &[])?;
-    let information = Endpoint::InitInformation.publish(0, Principal::Everyone)?;
-    let control = Endpoint::InitControl.publish(0, Principal::Group(&group))?;
+    let information = Endpoint::InitInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let control = Endpoint::InitControl.publish(0, Principal::Group(&group), QueueConfig::new(128, 65536))?;
     let domain = IoDomain::new(0)?;
     let mut manager = Manager {
         services: Vec::with_capacity(MAX_SERVICES),
@@ -360,7 +360,7 @@ fn run(startup: Startup<'_>) -> Result<()> {
         while queue.discard()? {}
         Ok(())
     })?;
-    let bootstrap = MessageQueue::create(128, 4096)?;
+    let bootstrap = MessageQueue::create(QueueConfig::new(128, 4096))?;
     dispatcher.on_message(BOOTSTRAP, bootstrap, |manager, _, packet| {
         let now = monotonic()?;
         if let Packet {

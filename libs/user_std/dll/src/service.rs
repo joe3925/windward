@@ -5,7 +5,7 @@ use core::ffi::c_char;
 use core::slice::from_raw_parts;
 use core::str::from_utf8;
 use user_api::io::{Completion, CompletionQueue, IoCompletion, Operation};
-use user_api::message::{Grant, Message, MessageQueue};
+use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::ObjectRights;
 use user_api::user_sys::sys_create_mq;
 use user_api::user_types::message::{MIN_QUEUE_SLOTS, QueueLayout};
@@ -35,7 +35,7 @@ unsafe extern "C" fn service_open(
         borrow(&bootstrap).map_err(status)?;
         let supervisor_pid = u64::from_le_bytes(unsafe { arguments.cast::<[u8; 8]>().read() });
         let supervisor = open(OBJECT_PROGRAM, supervisor_pid, ObjectRights::WAIT)?;
-        let inbox = unsafe { sys_create_mq(16, 4096, layout) };
+        let inbox = unsafe { sys_create_mq(&QueueConfig::new(16, 4096), layout) };
         if is_err(inbox) {
             return Err(inbox);
         }
@@ -85,7 +85,7 @@ unsafe extern "C" fn service_install(
         let control = open(QUEUE_INIT_CONTROL, 0, ObjectRights::SUBMIT)?;
         let pid = control.query::<QueueOwner>().map_err(status)?.pid;
         let supervisor = open(OBJECT_PROGRAM, pid, ObjectRights::WAIT)?;
-        let mut reply = MessageQueue::create(MIN_QUEUE_SLOTS, 64).map_err(status)?;
+        let mut reply = MessageQueue::create(QueueConfig::new(MIN_QUEUE_SLOTS, 64)).map_err(status)?;
         let data = &paths[..manifest_len + 1 + executable_len];
         Message::new(SERVICE_INSTALL, data, &[Grant::queue(reply.handle())])
             .and_then(|request| request.send(&control))

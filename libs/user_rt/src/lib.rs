@@ -15,7 +15,7 @@ mod dispatcher;
     feature = "process-heap",
     any(not(target_os = "leeward"), target_env = "std")
 ))]
-pub use dispatcher::Dispatcher;
+pub use dispatcher::{Dispatcher, spawn_thread};
 
 #[cfg(all(feature = "exceptions", any(leeward, target_env = "std")))]
 mod exception;

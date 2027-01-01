@@ -29,8 +29,8 @@ const EFI_LOADER: &str = if cfg!(target_arch = "aarch64") {
 } else {
     "EFI/BOOT/BOOTX64.EFI"
 };
-const INIT: &str = r"C:\System\init.exe";
-const INSTALLER: &str = r"C:\System\installer.exe";
+const INIT: &str = r"C:\system\init.exe";
+const INSTALLER: &str = r"C:\system\installer.exe";
 
 #[derive(Deserialize)]
 struct Boot {
@@ -128,6 +128,7 @@ impl Source {
         target: &mut Disk,
         partition: &Partition,
         manifest: Option<&str>,
+        mut copied: impl FnMut(u64),
     ) -> Result<(), Box<dyn Error>> {
         let mut input = Volume::new(source, &self.partition)?;
         let mut output = Volume::new(target, partition)?;
@@ -157,6 +158,7 @@ impl Source {
                     file.read_exact(&mut buffer[..count]).map_err(error)?;
                     copy.write_all(&buffer[..count]).map_err(error)?;
                     left -= count as u64;
+                    copied(count as u64);
                 }
                 copy.flush().map_err(error)?;
             }
@@ -293,12 +295,17 @@ impl Installer {
                     .partitions
                     .iter()
                     .find(|p| p.number == number && p.kind == BASIC)
-                    .ok_or("Select a GPT basic data volume.")?
-                    .clone();
+                    .ok_or("Select a GPT basic data volume.")?;
                 if system.attributes & ((1 << 60) | 1) != 0 {
                     return Err("This volume is read-only or required by the platform.".into());
                 }
-                layout.add_efi()?;
+                layout.add_efi(Some(number))?;
+                let system = layout
+                    .partitions
+                    .iter()
+                    .find(|p| p.number == number)
+                    .ok_or("Missing target partition.")?
+                    .clone();
                 (layout, system)
             }
         };
@@ -332,7 +339,11 @@ impl Installer {
         })
     }
 
-    pub fn install(&mut self, plan: Installation) -> Result<(), Box<dyn Error>> {
+    pub fn install(
+        &mut self,
+        plan: Installation,
+        mut progress: impl FnMut(&str, u64),
+    ) -> Result<(), Box<dyn Error>> {
         let [source, target] = self
             .drives
             .get_disjoint_mut([self.source, plan.index])
@@ -358,24 +369,48 @@ impl Installer {
         for (span, value) in edits {
             manifest.replace_range(span, value);
         }
-        self.system
-            .copy_to(&mut source.disk, &mut target.disk, &plan.system, None)?;
-        self.efi.copy_to(
-            &mut source.disk,
-            &mut target.disk,
-            &plan.efi,
-            Some(&manifest),
-        )?;
+        let total: u64 = self
+            .system
+            .entries
+            .iter()
+            .chain(&self.efi.entries)
+            .filter_map(|entry| entry.size)
+            .sum();
+        let mut done = 0;
+        for (source_files, partition, config, stage) in [
+            (&self.system, &plan.system, None, "Copying system files"),
+            (
+                &self.efi,
+                &plan.efi,
+                Some(manifest.as_str()),
+                "Installing the EFI loader",
+            ),
+        ] {
+            let mut percent = done * 98 / total;
+            progress(stage, percent);
+            source_files.copy_to(
+                &mut source.disk,
+                &mut target.disk,
+                partition,
+                config,
+                |bytes| {
+                    done += bytes;
+                    let next = done * 98 / total;
+                    if next > percent {
+                        percent = next;
+                        progress(stage, percent);
+                    }
+                },
+            )?;
+        }
+        progress("Writing the partition table", 98);
         plan.layout.write(&mut target.disk)?;
+        progress("Checking the partition table", 99);
         target.layout = Arc::new(Layout::read(&mut target.disk)?);
         if *target.layout != plan.layout {
             return Err("Could not verify the new partition table.".into());
         }
-        restart();
+        progress("Installation complete", 100);
         Ok(())
     }
-}
-
-fn restart() {
-    // TODO: Restart the system when Leeward provides a restart operation.
 }

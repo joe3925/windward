@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use user_api::Handle;
 use user_api::io::{BlockingQueue, Operation};
-use user_api::message::Message;
+use user_api::message::{Message, QueueConfig};
+use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_api::object::{ObjectRights, Principal};
 use user_api::process::{self, Child, Launch, ProcessExitStatus};
 use user_api::security::{Privileges, create_context};
@@ -132,7 +133,7 @@ impl Processes {
         let desktop_name = graphical.then(|| Directory::Desktop.name()).transpose()?;
         let directory = self.root.create_directory(&name)?;
         let setup = (|| -> Result<_> {
-            let launch = Endpoint::SessionLaunch.publish(id, Principal::Everyone)?;
+            let launch = Endpoint::SessionLaunch.publish(id, Principal::Everyone, QueueConfig::new(128, MAX_MESSAGE_BYTES))?;
             let desktop = if let Some(component) = &desktop_name {
                 let child = directory.create_directory(component)?;
                 child.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;

@@ -62,7 +62,6 @@ impl Activation {
 pub struct Writer {
     pub activation: Activation,
     pub notifications: Option<Handle>,
-    pub desktop_input: Option<Handle>,
     pub view: Option<Handle>,
     pub visible: bool,
 }
@@ -112,18 +111,6 @@ impl Output {
 
     pub fn finish_switch(&mut self, dispatcher: &mut Dispatcher<Display>) -> Result<()> {
         let next = self.pending.take();
-        let desktop_input = match (&next, &mut self.active) {
-            (Some((_, next)), Some(current))
-                if next.fullscreen != 0 && next.desktop == current.activation.desktop =>
-            {
-                if current.activation.fullscreen == 0 {
-                    current.notifications.take()
-                } else {
-                    current.desktop_input.take()
-                }
-            }
-            _ => None,
-        };
         if let Err(error) = self.revoke(dispatcher) {
             if let Some((_, activation)) = next {
                 activation.notify(display::LOST);
@@ -153,7 +140,6 @@ impl Output {
         self.active = Some(Writer {
             activation,
             notifications: None,
-            desktop_input,
             view: None,
             visible: false,
         });

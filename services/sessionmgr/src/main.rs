@@ -14,7 +14,7 @@ use ipc::{path, respond};
 use processes::{EXIT_BASE, PUBLISH, Processes, State};
 use registry_format::{Key, Message};
 use user_api::io::{BlockingQueue, IoDomain};
-use user_api::message::MessageQueue;
+use user_api::message::{MessageQueue, QueueConfig};
 use user_api::object::Principal;
 use user_api::system::monotonic;
 use user_api::user_types::message::MAX_MESSAGE_BYTES;
@@ -64,9 +64,9 @@ fn run(startup: Startup<'_>, service: Service) -> Result<()> {
         None
     };
     let domain = IoDomain::new(0)?;
-    let information = Endpoint::SessionInformation.publish(0, Principal::Everyone)?;
-    let control = Endpoint::SessionControl.publish(0, Principal::Everyone)?;
-    let replies = MessageQueue::create(256, MAX_MESSAGE_BYTES)?;
+    let information = Endpoint::SessionInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let control = Endpoint::SessionControl.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let replies = MessageQueue::create(QueueConfig::new(256, MAX_MESSAGE_BYTES))?;
     let processes = Processes {
         root: Directory::Sessions.open(0, PUBLISH)?,
         sessions: BTreeMap::new(),

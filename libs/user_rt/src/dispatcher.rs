@@ -22,6 +22,7 @@ type Maintenance<S> = dyn FnMut(&mut S, &mut Dispatcher<S>) -> Result<Option<Dur
 
 enum Registration<S> {
     Queue(MessageQueue, Box<QueueCallback<S>>),
+    Source(Box<Callback<S, u64>>),
     Process(Box<Callback<S, Completion>>),
 }
 
@@ -33,6 +34,29 @@ pub struct Dispatcher<S> {
     maintain: Option<Box<Maintenance<S>>>,
     active_queue: Option<u64>,
     stopped: bool,
+}
+
+pub fn spawn_thread<F: FnOnce() -> Result<()> + Send + 'static>(entry: F) -> Result<Handle> {
+    unsafe extern "C" fn worker<F: FnOnce() -> Result<()> + Send + 'static>(context: usize) -> ! {
+        let work = unsafe { Box::from_raw(context as *mut F) };
+        let code = match work() {
+            Ok(()) => 0,
+            Err(error) => {
+                log!("worker failed: {error}");
+                1
+            }
+        };
+        unsafe { exit_thread_code(code) }
+    }
+
+    let work = Box::into_raw(Box::new(entry));
+    match unsafe { thread::create(worker::<F>, work as usize, 0, 0) } {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            drop(unsafe { Box::from_raw(work) });
+            Err(error.into())
+        }
+    }
 }
 
 impl<S: Send + 'static> Dispatcher<S> {
@@ -63,6 +87,27 @@ impl<S: Send + 'static> Dispatcher<S> {
         self.events.queue(key, &queue)?;
         self.registrations
             .insert(key, Registration::Queue(queue, Box::new(callback)));
+        Ok(())
+    }
+
+    pub fn on_ready<T: AsRef<MessageQueue> + Send + 'static>(
+        &mut self,
+        key: u64,
+        mut source: T,
+        mut callback: impl FnMut(&mut S, &mut Self, &mut T) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.check_key(key)?;
+        self.events.queue(key, source.as_ref())?;
+        self.registrations.insert(
+            key,
+            Registration::Source(Box::new(move |state, dispatcher, key| {
+                callback(state, dispatcher, &mut source)?;
+                if dispatcher.active_queue == Some(key) && !dispatcher.stopped {
+                    dispatcher.events.queue(key, source.as_ref())?;
+                }
+                Ok(())
+            })),
+        );
         Ok(())
     }
 
@@ -155,29 +200,8 @@ impl<S: Send + 'static> Dispatcher<S> {
         self.stopped = true;
     }
 
-    pub fn spawn(self, state: S) -> Result<Handle> {
-        unsafe extern "C" fn worker<S: Send + 'static>(context: usize) -> ! {
-            let mut work = unsafe { Box::from_raw(context as *mut (Dispatcher<S>, S)) };
-            let (dispatcher, state) = &mut *work;
-            let code = match dispatcher.run(state) {
-                Ok(()) => 0,
-                Err(error) => {
-                    log!("dispatcher failed: {error}");
-                    1
-                }
-            };
-            drop(work);
-            unsafe { exit_thread_code(code) }
-        }
-
-        let work = Box::into_raw(Box::new((self, state)));
-        match unsafe { thread::create(worker::<S>, work as usize, 0, 0) } {
-            Ok(handle) => Ok(handle),
-            Err(error) => {
-                drop(unsafe { Box::from_raw(work) });
-                Err(error.into())
-            }
-        }
+    pub fn spawn(mut self, mut state: S) -> Result<Handle> {
+        spawn_thread(move || self.run(&mut state))
     }
 
     fn run(&mut self, state: &mut S) -> Result<()> {
@@ -222,6 +246,14 @@ impl<S: Send + 'static> Dispatcher<S> {
                 .ok_or("unregistered completion")?
             {
                 Registration::Process(mut callback) => callback(state, self, completion)?,
+                Registration::Source(mut callback) => {
+                    self.active_queue = Some(key);
+                    callback(state, self, key)?;
+                    if self.active_queue.take().is_some() && !self.stopped {
+                        self.registrations
+                            .insert(key, Registration::Source(callback));
+                    }
+                }
                 Registration::Queue(mut queue, mut callback) => {
                     self.active_queue = Some(key);
                     callback(state, self, &mut queue)?;

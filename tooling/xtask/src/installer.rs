@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::env::{consts::ARCH, var_os};
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{copy, create_dir_all, read_to_string};
+use std::fs::{copy, create_dir_all, read_dir, read_to_string};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir_in;
@@ -152,7 +152,7 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         .current_dir(root.join("../rustOS"))
         .env_remove("LEEWARD_DISK")
         .env_remove("LEEWARD_DISK_FORMAT")
-        .env("INIT_PROCESS", r"C:\System\installer.exe")
+        .env("INIT_PROCESS", r"C:\system\installer.exe")
         .args(["xtask", "build", "--platform"])
         .arg(platform)
         .arg("--staging-dir")
@@ -173,11 +173,19 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         }
     }
     let system = stage.join("system");
+    let assets = system.join("assets");
+    create_dir_all(&assets)?;
+    for entry in read_dir(root.join("system/assets"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            copy(entry.path(), assets.join(entry.file_name()))?;
+        }
+    }
     for binary in ["installer.exe", "init.exe"] {
         copy(bin.join(binary), system.join(binary))?;
     }
-    create_dir_all(system.join("Lib"))?;
-    copy(bin.join("user_std.dll"), system.join("Lib/user_std.dll"))?;
+    create_dir_all(system.join("lib"))?;
+    copy(bin.join("user_std.dll"), system.join("lib/user_std.dll"))?;
     apply_services(stage, services, Mode::Seed(machine))?;
     image::write(stage, &output, &apps)?;
     println!("Created Windward {arch} installer at {}", output.display());

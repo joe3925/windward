@@ -12,7 +12,6 @@ test = false
 bench = false
 
 [dependencies]
-embedded-graphics = { version = "0.8", default-features = false }
 user_api.workspace = true
 user_rt.workspace = true
 user_std = { workspace = true, features = ["alloc"] }

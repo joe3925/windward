@@ -4,13 +4,14 @@ use core::ptr::from_ref;
 use core::str::from_utf8;
 use user_api::object::{ObjectRights, ObjectTag};
 use user_api::user_types::device::display::MONITOR_INTERFACE;
+use user_api::user_types::device::input::INPUT_INTERFACE;
 use user_api::user_types::status::is_err;
 use user_api::{Error, Handle};
 use user_std_abi::{
     BUFFER_TOO_SMALL, DIRECTORY_AUTHENTICATION, DIRECTORY_DESKTOP, DIRECTORY_DESKTOP_MANAGER,
     DIRECTORY_DISPLAY, DIRECTORY_INIT, DIRECTORY_LOGIN, DIRECTORY_PRIVATE, DIRECTORY_ROOT,
     DIRECTORY_SERVICES, DIRECTORY_SESSION, DIRECTORY_SESSION_MANAGER, DIRECTORY_SESSIONS,
-    INVALID_ARGUMENT, INVALID_DATA, MAX_KNOWN_OBJECT_BYTES, OBJECT_MONITOR_MANAGER, OBJECT_NAME,
+    INVALID_ARGUMENT, INVALID_DATA, MAX_KNOWN_OBJECT_BYTES, OBJECT_INPUT, OBJECT_MONITOR_MANAGER, OBJECT_NAME,
     OBJECT_PATH, OBJECT_PROGRAM, OK, OVERFLOW, QUEUE_AUTHENTICATE, QUEUE_DESKTOP_CONTROL,
     QUEUE_DISPLAY_CONTROL, QUEUE_DISPLAY_INFORMATION, QUEUE_DISPLAY_PRESENTATION,
     QUEUE_INIT_CONTROL, QUEUE_INIT_INFORMATION, QUEUE_LOGIN, QUEUE_LOGIN_DESKTOP,
@@ -104,6 +105,10 @@ impl ObjectPath {
             QUEUE_DESKTOP_CONTROL => (ObjectTag::Queue, DIRECTORY_DESKTOP_MANAGER, "Control"),
             QUEUE_LOGIN_DESKTOP => (ObjectTag::Queue, DIRECTORY_DESKTOP_MANAGER, "Login"),
             QUEUE_WINDOW_MANAGER => (ObjectTag::Queue, DIRECTORY_DESKTOP, "WindowManager"),
+            OBJECT_INPUT => {
+                write!(self, r"\Links\Devices\{INPUT_INTERFACE}").map_err(|_| OVERFLOW)?;
+                return Ok(ObjectTag::Device);
+            }
             OBJECT_MONITOR_MANAGER => {
                 write!(self, r"\Links\Devices\{MONITOR_INTERFACE}").map_err(|_| OVERFLOW)?;
                 return Ok(ObjectTag::Device);

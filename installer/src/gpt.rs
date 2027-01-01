@@ -71,7 +71,8 @@ fn qword(record: &[u8], offset: usize) -> u64 {
 
 fn guid() -> Result<[u8; 16], Box<dyn Error>> {
     let mut bytes = [0; 16];
-    random(&mut bytes)?;
+    random(&mut bytes)
+        .map_err(|_| "Cannot create a GPT identifier. Check the firmware random source.")?;
     bytes[7] = (bytes[7] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(bytes)
@@ -332,7 +333,7 @@ impl Layout {
                 entries: vec![0; ENTRY_COUNT * ENTRY_SIZE],
             }),
         };
-        layout.add_efi()?;
+        layout.add_efi(None)?;
         let efi = &layout.partitions[0];
         let first = efi.first + efi.blocks;
         let blocks = (backup - first)
@@ -348,7 +349,7 @@ impl Layout {
         Ok(layout)
     }
 
-    pub fn add_efi(&mut self) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn add_efi(&mut self, selected: Option<u32>) -> Result<(), Box<dyn Error>> {
         let table = self.table.as_mut().ok_or("a valid GPT is required")?;
         if self.partitions.iter().any(|part| part.kind == EFI) {
             return Err(
@@ -367,10 +368,20 @@ impl Layout {
         }
         best = best.max(((table.last + 1).saturating_sub(start), start));
         if best.0 < blocks {
-            return Err(
-                "no free range can hold the EFI partition. Reformat the drive before installation."
-                    .into(),
-            );
+            let part = self
+                .partitions
+                .iter_mut()
+                .find(|p| Some(p.number) == selected && p.kind == BASIC)
+                .ok_or("No space for the EFI partition.")?;
+            let end = (part.first + part.blocks)
+                .checked_sub(blocks)
+                .map(|n| n - n % alignment)
+                .filter(|n| *n >= part.first + FAT32_MIN_BLOCKS)
+                .ok_or("The partition is too small for Windward and EFI.")?;
+            part.blocks = end - part.first;
+            let offset = (part.number as usize - 1) * ENTRY_SIZE + 40;
+            table.entries[offset..offset + 8].copy_from_slice(&(end - 1).to_le_bytes());
+            best.1 = end;
         }
         self.partitions
             .push(table.insert("EFI", EFI, best.1, blocks)?);

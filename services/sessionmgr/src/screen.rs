@@ -37,6 +37,7 @@ pub struct Screen {
     display: u64,
     desktop: u64,
     session: Option<u64>,
+    input: Option<u64>,
     control: Option<Handle>,
     pub outputs: BTreeMap<u64, Output>,
     sequence: u64,
@@ -61,6 +62,7 @@ impl Screen {
         if self.display != pid {
             self.display = pid;
             self.outputs.clear();
+            self.input = None;
         }
         self.control = None;
         self.inventory = 0;
@@ -78,6 +80,7 @@ impl Screen {
         if self.desktop != desktop || self.session != session {
             self.desktop = desktop;
             self.session = session;
+            self.input = None;
             for output in self.outputs.values_mut() {
                 *output = Output::default();
             }
@@ -174,9 +177,17 @@ impl Screen {
                             output.retry = Duration::MAX;
                             continue;
                         }
-                        let sent = inbox(writer).is_some_and(|queue| {
+                        let target = self.session.unwrap_or_default();
+                        let input_ready = self.input != Some(id)
+                            || inbox(self.desktop).is_some_and(|queue| {
+                                respond(
+                                    queue,
+                                    display::ACTIVATE_INPUT,
+                                    [id, generation, self.display, target, output.fullscreen],
+                                )
+                            });
+                        let sent = input_ready && inbox(writer).is_some_and(|queue| {
                             if output.fullscreen == 0 {
-                                let target = self.session.unwrap_or_default();
                                 respond(
                                     queue,
                                     session::ACTIVATE,
@@ -263,12 +274,33 @@ impl Screen {
             self.inventory = request;
             self.refresh = now + REFRESH;
         }
+        let input = if self.desktop != 0 {
+            self.outputs
+                .iter()
+                .find(|(_, output)| output.fullscreen != 0)
+                .or_else(|| self.outputs.first_key_value())
+                .map(|(&id, _)| id)
+        } else {
+            None
+        };
+        if input != self.input {
+            for id in [self.input, input].into_iter().flatten() {
+                if let Some(output) = self.outputs.get_mut(&id) {
+                    *output = Output {
+                        fullscreen: output.fullscreen,
+                        ..Output::default()
+                    };
+                }
+            }
+            self.input = input;
+        }
         for (&id, output) in &mut self.outputs {
             if now < output.retry {
                 continue;
             }
             let request = next()?;
-            let data = [id, self.desktop, output.fullscreen, request].map(u64::to_le_bytes);
+            let input = u64::from(self.input == Some(id));
+            let data = [id, self.desktop, output.fullscreen, request, input].map(u64::to_le_bytes);
             if Message::new(display::AUTHORIZE, data.as_flattened(), &grants)?
                 .send(control)
                 .is_err()

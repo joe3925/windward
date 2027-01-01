@@ -7,7 +7,7 @@ use core::str::from_utf8;
 use core::time::Duration;
 use user_api::io::{Completion, CompletionQueue, IoCompletion, Operation};
 use user_api::memory::Reservation;
-use user_api::message::{Grant, Message, MessageQueue};
+use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::ObjectRights;
 use user_api::process::{ExitReason, ProcessExitStatus};
 use user_api::system::monotonic;
@@ -42,7 +42,7 @@ fn request<const N: usize>(
         _ => return Err(INVALID_ARGUMENT),
     };
     let target = open(endpoint, scope, ObjectRights::SUBMIT).map_err(service_error)?;
-    let mut reply = MessageQueue::create(MIN_QUEUE_SLOTS, 32).map_err(status)?;
+    let mut reply = MessageQueue::create(QueueConfig::new(MIN_QUEUE_SLOTS, 32)).map_err(status)?;
     let queue = CompletionQueue::new(domain().map_err(status)?, 2, 2).map_err(status)?;
     let receive = queue
         .submit(Operation::mq_wait(reply.handle(), reply.consumed()))

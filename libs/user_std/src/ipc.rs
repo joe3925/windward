@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
-use user_api::message::MessageQueue;
-use user_api::user_types::status::{MsgErr, SyscallError};
+pub use user_api::message::{Grant, Message, MessageQueue, NO_OVERFLOW, QueueConfig};
+pub use user_api::user_types::status::{IO_STATUS_QUEUE_FULL, MsgErr, SyscallError};
 use user_api::{Error, Handle};
 
 pub fn words<const N: usize>(bytes: &[u8]) -> Option<[u64; N]> {

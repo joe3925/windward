@@ -9,10 +9,11 @@ use core::time::Duration;
 use outputs::{Activation, Displays, MAX_OUTPUTS};
 use user_api::io::{BlockingQueue, IoDomain};
 use user_api::memory::Protection;
-use user_api::message::{Message, MessageQueue};
+use user_api::message::{Message, MessageQueue, QueueConfig};
 use user_api::object::Principal;
 use user_api::system::monotonic;
 use user_api::user_types::device::display::DisplayMode;
+use user_api::user_types::object::QueueOwner;
 use user_api::user_types::status::{MsgErr, SyscallError};
 use user_api::{Error, Handle};
 use user_rt::{Dispatcher, Startup};
@@ -71,10 +72,18 @@ impl<const N: usize> Request<N> {
     }
 }
 
+struct InputBinding {
+    id: u64,
+    token: [u8; 16],
+    queue: Option<Handle>,
+    start_at: Option<Duration>,
+}
+
 struct Display {
     io: BlockingQueue,
     displays: Displays,
     manager: u64,
+    input: Option<InputBinding>,
     refresh_at: Duration,
     generation: u64,
 }
@@ -83,11 +92,12 @@ fn run(_: Startup<'_>, service: Service) -> Result<()> {
     let domain = IoDomain::new(0)?;
     let mut io = BlockingQueue::new(&domain)?;
     let mut dispatcher = Dispatcher::<Display>::with_domain(&domain, MAX_OUTPUTS + 6)?;
-    let information = Endpoint::DisplayInformation.publish(0, Principal::Everyone)?;
-    let presentation = Endpoint::DisplayPresentation.publish(0, Principal::Everyone)?;
-    let control = Endpoint::DisplayControl.publish(0, Principal::Everyone)?;
+    let information = Endpoint::DisplayInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let presentation = Endpoint::DisplayPresentation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let control = Endpoint::DisplayControl.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
     dispatcher.on_service(service, |display, dispatcher, event| {
         if matches!(event, ServiceEvent::Shutdown) {
+            display.stop_input();
             display.displays.lock(dispatcher);
             dispatcher.stop();
         }
@@ -108,6 +118,7 @@ fn run(_: Startup<'_>, service: Service) -> Result<()> {
         io,
         displays,
         manager: 0,
+        input: None,
         refresh_at: started + REFRESH_INTERVAL,
         generation: u64::try_from(started.as_nanos())?,
     })?;
@@ -115,6 +126,15 @@ fn run(_: Startup<'_>, service: Service) -> Result<()> {
 }
 
 impl Display {
+    fn stop_input(&mut self) {
+        if let Some(binding) = self.input.take()
+            && let Some(queue) = binding.queue
+        {
+            let _ = Message::new(display::STOP_INPUT, &binding.token, &[])
+                .and_then(|message| message.send(&queue));
+        }
+    }
+
     fn refresh(&mut self, dispatcher: &mut Dispatcher<Self>) -> Result<Option<Duration>> {
         let now = monotonic()?;
         if now >= self.refresh_at {
@@ -133,6 +153,38 @@ impl Display {
             }
             true
         });
+        if let Some(binding) = &mut self.input
+            && let Some(queue) = &binding.queue
+        {
+            let Some(output) = self.displays.outputs.get(&binding.id).filter(|output| {
+                output.pending.is_none()
+                    && output.active.as_ref().is_some_and(|writer| {
+                        writer.activation.token == binding.token
+                    })
+            }) else {
+                self.stop_input();
+                return Ok(Some(wake));
+            };
+            if let Some(start_at) = binding.start_at
+                && output.active.as_ref().is_some_and(|writer| writer.visible)
+                && dispatcher.queue(CONTROL)?.peek()?.is_none()
+                && dispatcher.service()?.inbox.peek()?.is_none()
+            {
+                if now >= start_at {
+                    let mut data = [0; 24];
+                    data[..16].copy_from_slice(&binding.token);
+                    data[16..20].copy_from_slice(&output.mode.width.to_le_bytes());
+                    data[20..].copy_from_slice(&output.mode.height.to_le_bytes());
+                    binding.start_at = Message::new(display::START_INPUT, &data, &[])?
+                        .send(queue)
+                        .is_err()
+                        .then_some(now + Duration::from_millis(10));
+                }
+                if let Some(retry) = binding.start_at {
+                    wake = wake.min(retry);
+                }
+            }
+        }
         Ok(Some(wake))
     }
 
@@ -151,10 +203,12 @@ impl Display {
         };
         if self.manager != 0 {
             dispatcher.cancel(MANAGER_EXIT)?;
+            self.stop_input();
             self.displays.lock(dispatcher);
         }
         dispatcher.on_process(MANAGER_EXIT, &process, |display, dispatcher, _| {
             display.manager = 0;
+            display.stop_input();
             display.displays.lock(dispatcher);
             Ok(())
         })?;
@@ -192,6 +246,7 @@ impl Display {
                 attachment: Some(reply),
                 ..
             }) = Request::receive(control)?
+                && matches!(reply.query(), Ok(QueueOwner { pid }) if pid == sender)
                 && self.accept_manager(dispatcher, sender)?
             {
                 let mut state = Vec::with_capacity(self.displays.connected.len() + 2);
@@ -202,54 +257,20 @@ impl Display {
             }
             return Ok(());
         }
-        if kind == Some(display::INPUT) {
-            let Some(Request {
-                sender,
-                words: [id, epoch, event],
-                attachment: None,
-                ..
-            }) = Request::receive(control)?
-            else {
-                return Ok(());
-            };
-            if sender == 0 || sender != self.manager {
-                return Ok(());
-            }
-            let Some(output) = self.displays.outputs.get(&id) else {
-                return Ok(());
-            };
-            let Some(writer) = &output.active else {
-                return Ok(());
-            };
-            if !writer.visible
-                || output.pending.is_some()
-                || writer.activation.token[8..] != epoch.to_le_bytes()
-            {
-                return Ok(());
-            }
-            let desktop = if writer.activation.fullscreen == 0 {
-                &writer.notifications
-            } else {
-                &writer.desktop_input
-            };
-            if let Some(queue) = desktop {
-                let mut data = [0u8; 24];
-                data[..16].copy_from_slice(&writer.activation.token);
-                data[16..].copy_from_slice(&event.to_le_bytes());
-                let _ = Message::new(display::INPUT, &data, &[])?.send(queue);
-            }
-            return Ok(());
-        }
         let Some(Request {
             kind: display::AUTHORIZE,
             sender,
-            words: [id, desktop, fullscreen, request],
+            words: [id, desktop, fullscreen, request, input],
             attachment: Some(reply),
         }) = Request::receive(control)?
         else {
             return Ok(());
         };
-        if (desktop == 0 && fullscreen != 0) || !self.accept_manager(dispatcher, sender)? {
+        if input > 1
+            || (desktop == 0 && (fullscreen != 0 || input != 0))
+            || !matches!(reply.query(), Ok(QueueOwner { pid }) if pid == sender)
+            || !self.accept_manager(dispatcher, sender)?
+        {
             return Ok(());
         }
         self.generation = self
@@ -259,6 +280,15 @@ impl Display {
         let mut token = [0; 16];
         token[..8].copy_from_slice(&id.to_le_bytes());
         token[8..].copy_from_slice(&self.generation.to_le_bytes());
+        if input != 0 || self.input.as_ref().is_some_and(|binding| binding.id == id) {
+            self.stop_input();
+            self.input = (input != 0).then_some(InputBinding {
+                id,
+                token,
+                queue: None,
+                start_at: Some(Duration::ZERO),
+            });
+        }
         let next = Activation {
             desktop,
             fullscreen,
@@ -310,7 +340,25 @@ impl Display {
             return Ok(());
         };
         let activation = &writer.activation;
-        if sender != activation.writer() || activation.token[8..] != epoch.to_le_bytes() {
+        if activation.token[8..] != epoch.to_le_bytes() {
+            return Ok(());
+        }
+        if kind == display::BIND_INPUT {
+            if sender == activation.desktop
+                && sender != 0
+                && let Some(binding) = &mut self.input
+                && binding.token == activation.token
+                && binding.queue.is_none()
+                && output.pending.is_none()
+                && let Some(queue) = attachment
+                && matches!(queue.query(), Ok(QueueOwner { pid }) if pid == sender)
+                && Endpoint::DesktopControl.owner(0).ok() == Some(sender)
+            {
+                binding.queue = Some(queue);
+            }
+            return Ok(());
+        }
+        if sender != activation.writer() {
             return Ok(());
         }
         if output.pending.is_some() {
@@ -320,7 +368,10 @@ impl Display {
             return Ok(());
         }
         match (kind, attachment) {
-            (display::CONNECT, Some(reply)) if writer.view.is_none() => {
+            (display::CONNECT, Some(reply))
+                if writer.view.is_none()
+                    && matches!(reply.query(), Ok(QueueOwner { pid }) if pid == sender) =>
+            {
                 let mut mode = [0; 16 + DisplayMode::SIZE];
                 mode[..16].copy_from_slice(&activation.token);
                 mode[16..].copy_from_slice(&output.mode.to_le_bytes());

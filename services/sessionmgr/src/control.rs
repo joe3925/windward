@@ -405,7 +405,10 @@ impl Control {
         let Some(member) = session.processes.get_mut(&sender) else {
             return;
         };
-        if kind == REGISTER && data.is_empty() && member.inbox.is_none() {
+        if kind == REGISTER && data.is_empty() && member.inbox.is_none()
+            && let Some(inbox) = &attachment
+            && matches!(inbox.query(), Ok(QueueOwner { pid }) if pid == sender)
+        {
             member.inbox = attachment;
         } else if member.role == Role::Terminal
             && self.active == Some(id)

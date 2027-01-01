@@ -25,7 +25,7 @@ use user_std_abi::{
 pub const MAX_MANIFEST: usize = 16 * 1024;
 pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 pub const MAX_SERVICES: usize = 128;
-pub const IMAGE_DIRECTORY: &str = r"C:\System\Services\";
+pub const IMAGE_DIRECTORY: &str = r"C:\system\services\";
 
 const DIRECTORIES: &[(&str, u32)] = &[
     ("Authentication", DIRECTORY_AUTHENTICATION),

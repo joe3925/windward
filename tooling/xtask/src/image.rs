@@ -121,10 +121,10 @@ pub fn write(staging: &Path, output: &Path, apps: &[PathBuf]) -> Result<(), Box<
     if !apps.is_empty()
         && !entries
             .iter()
-            .any(|entry| entry.path.eq_ignore_ascii_case("Applications"))
+            .any(|entry| entry.path.eq_ignore_ascii_case("applications"))
     {
         entries.push(Entry {
-            path: "Applications".into(),
+            path: "applications".into(),
             file: None,
         });
     }
@@ -133,7 +133,7 @@ pub fn write(staging: &Path, output: &Path, apps: &[PathBuf]) -> Result<(), Box<
         if !app.is_dir() {
             return Err(format!("expected an application directory at {}", app.display()).into());
         }
-        collect(app, &format!("Applications/{name}"), &mut entries)?;
+        collect(app, &format!("applications/{name}"), &mut entries)?;
     }
     let (efi_files, system_files): (Vec<_>, Vec<_>) = entries
         .into_iter()

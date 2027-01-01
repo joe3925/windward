@@ -11,6 +11,8 @@ pub mod filesystem;
 pub mod heap;
 pub mod imports;
 #[cfg(feature = "alloc")]
+pub mod input;
+#[cfg(feature = "alloc")]
 pub mod io;
 #[cfg(feature = "alloc")]
 pub mod ipc;
@@ -19,11 +21,13 @@ pub mod process;
 #[cfg(feature = "alloc")]
 pub mod service;
 pub mod session;
+#[cfg(feature = "alloc")]
+pub mod window;
 
 use core::error;
 use core::fmt::{self, Display, Formatter};
 pub use imports::thread_detach as detach_thread;
-use user_api::user_types::status::{IO_STATUS_FILE_ERROR_BASE, IO_STATUS_MESSAGE_ERROR_BASE};
+use user_api::user_types::status::{IO_STATUS_FILE_ERROR_BASE, IO_STATUS_MESSAGE_ERROR_BASE, IO_STATUS_QUEUE_FULL, MsgErr, SyscallError};
 pub use user_std_abi as abi;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +39,7 @@ pub enum Error {
     NoMemory,
     BufferTooSmall(usize),
     Overflow,
+    QueueFull,
     SessionAccessDenied,
     SessionNotFound,
     SessionClosing,
@@ -70,6 +75,10 @@ impl Error {
                 status,
                 transferred: 0,
             }),
+            IO_STATUS_QUEUE_FULL => Err(Self::QueueFull),
+            other if matches!(SyscallError::decode(other), Some(SyscallError::Message(MsgErr::QueueFull, _))) => {
+                Err(Self::QueueFull)
+            }
             other => Err(Self::Unknown(other)),
         }
     }
@@ -85,6 +94,7 @@ impl Display for Error {
             Self::NoMemory => f.write_str("allocation failed"),
             Self::BufferTooSmall(size) => write!(f, "buffer requires {size} bytes"),
             Self::Overflow => f.write_str("value out of range"),
+            Self::QueueFull => f.write_str("message queue full"),
             Self::SessionAccessDenied => f.write_str("session access denied"),
             Self::SessionNotFound => f.write_str("session or launch not found"),
             Self::SessionClosing => f.write_str("session is closing"),

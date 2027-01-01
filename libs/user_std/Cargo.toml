@@ -7,10 +7,11 @@ publish.workspace = true
 
 [features]
 default = ["alloc"]
-alloc = []
+alloc = ["dep:windward_protocol"]
 
 [dependencies]
 user_api.workspace = true
+windward_protocol = { workspace = true, optional = true }
 user_std_abi.workspace = true
 
 [build-dependencies]

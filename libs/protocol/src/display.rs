@@ -4,7 +4,10 @@ pub const CONNECT: u32 = 0x302;
 pub const MAP: u32 = 0x303;
 pub const FRAME: u32 = 0x304;
 pub const STOPPED: u32 = 0x305;
-pub const INPUT: u32 = 0x306;
+pub const ACTIVATE_INPUT: u32 = 0x307;
+pub const BIND_INPUT: u32 = 0x308;
+pub const START_INPUT: u32 = 0x309;
+pub const STOP_INPUT: u32 = 0x30a;
 
 pub const CLEARED: u32 = 0x310;
 pub const MODE: u32 = 0x311;
