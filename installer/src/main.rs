@@ -42,13 +42,9 @@ fn run(startup: Startup<'_>) -> Result<()> {
         return Err("installer requires initial process privileges".into());
     }
     let path = format!("{SERVICES_ROOT}/desktopmgr/Parameters");
-    let mut bytes = vec![0; registry_read_key(&path, &mut []).unwrap_or(0)];
-    let parameters = if bytes.is_empty() {
-        Key::default()
-    } else {
-        let size = registry_read_key(&path, &mut bytes)?;
-        Key::decode(bytes.get(..size).ok_or(Error::InvalidData)?)?
-    };
+    let mut bytes = vec![0; registry_read_key(&path, &mut [])?];
+    let size = registry_read_key(&path, &mut bytes)?;
+    let parameters = Key::decode(bytes.get(..size).ok_or(Error::InvalidData)?)?;
     let cursor = Arc::new(CursorImage::load(parameters.string("Cursor"))?);
     let domain = IoDomain::new(0)?;
     let mut dispatcher = Dispatcher::<Installer>::with_domain(&domain, 2)?;

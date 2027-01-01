@@ -18,7 +18,9 @@ pub struct CursorImage {
 
 impl CursorImage {
     pub fn load(path: Option<&str>) -> service::Result<Self> {
-        let path = path.unwrap_or(r"C:\system\assets\arrow.cursor");
+        let path = path
+            .filter(|path| !path.is_empty())
+            .ok_or("Missing desktopmgr Cursor registry value")?;
         let (mut file, size) = File::open_with_size(path, OpenFlags::ReadOnly | OpenFlags::Open)?;
         if !(1..=64 * 66).contains(&size) {
             return Err("Invalid cursor file size".into());
