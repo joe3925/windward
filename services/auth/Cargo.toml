@@ -12,6 +12,8 @@ test = false
 bench = false
 
 [dependencies]
+user_api.workspace = true
+windward_protocol.workspace = true
 user_rt.workspace = true
 user_std = { workspace = true, features = ["alloc"] }
 

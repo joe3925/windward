@@ -6,8 +6,5 @@ restart = "always"
 dependencies = ["display", "sessionmgr"]
 directories = ["DesktopManager"]
 
-[parameters]
-Cursor = 'C:\system\assets\arrow.cursor'
-
 [devices]
 "leeward.input" = ["observe", "consume", "configure", "acquire-memory"]

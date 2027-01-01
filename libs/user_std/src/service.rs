@@ -35,6 +35,11 @@ pub fn install(manifest: &str, executable: &str) -> result::Result<(), Error> {
     Error::check(status, 0)
 }
 
+pub fn start(name: &str) -> result::Result<(), Error> {
+    let status = unsafe { imports::service_start(name.as_ptr().cast(), name.len()) };
+    Error::check(status, 0)
+}
+
 pub struct Service {
     pub supervisor_pid: u64,
     pub supervisor: Handle,

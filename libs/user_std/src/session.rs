@@ -11,9 +11,33 @@ pub fn launch(
     arguments: &[u8],
     environment: &[u8],
 ) -> Result<LaunchedProcess, Error> {
+    launch_process(image, working_directory, arguments, environment, false)
+}
+
+pub fn launch_elevated(
+    image: &str,
+    working_directory: &str,
+    arguments: &[u8],
+    environment: &[u8],
+) -> Result<LaunchedProcess, Error> {
+    launch_process(image, working_directory, arguments, environment, true)
+}
+
+fn launch_process(
+    image: &str,
+    working_directory: &str,
+    arguments: &[u8],
+    environment: &[u8],
+    elevated: bool,
+) -> Result<LaunchedProcess, Error> {
+    let launch = if elevated {
+        imports::session_launch_elevated
+    } else {
+        imports::session_launch
+    };
     let mut process = LaunchedProcess::default();
     let status = unsafe {
-        imports::session_launch(
+        launch(
             image.as_ptr().cast(),
             image.len(),
             working_directory.as_ptr().cast(),
@@ -27,6 +51,18 @@ pub fn launch(
     };
     Error::check(status, 0)?;
     Ok(process)
+}
+
+pub fn install_driver(manifest_path: &str, image_path: &str) -> Result<(), Error> {
+    let status = unsafe {
+        imports::session_install_driver(
+            manifest_path.as_ptr().cast(),
+            manifest_path.len(),
+            image_path.as_ptr().cast(),
+            image_path.len(),
+        )
+    };
+    Error::check(status, 0)
 }
 
 pub fn wait(id: u64) -> Result<ProcessExitStatus, Error> {

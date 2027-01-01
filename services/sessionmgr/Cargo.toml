@@ -12,11 +12,16 @@ test = false
 bench = false
 
 [dependencies]
+spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
+object = { version = "0.39.1", default-features = false, features = ["read_core", "pe"] }
 registry_format.workspace = true
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+toml = { version = "0.9.12", default-features = false, features = ["parse", "serde"] }
 user_api.workspace = true
 user_rt.workspace = true
 user_std = { workspace = true, features = ["alloc"] }
 windward_protocol.workspace = true
+windward_util.workspace = true
 
 [lints]
 workspace = true

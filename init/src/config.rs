@@ -38,8 +38,10 @@ pub struct Unit {
     pub context: Handle,
     pub parameters: Vec<u8>,
     pub dependencies: Vec<usize>,
+    pub missing_dependencies: bool,
     pub start: Start,
     pub administrator: bool,
+    pub install_services: bool,
     pub restart: Restart,
 }
 
@@ -94,7 +96,7 @@ fn entries<'a>(
 }
 
 impl Manager {
-    pub fn register(&mut self, name: &str, key: &Key, executable: Option<&[u8]>) -> Result<()> {
+    pub fn register(&mut self, name: &str, key: &Key, source: Option<&str>) -> Result<()> {
         let image = key.string("ImagePath").ok_or("missing service ImagePath")?;
         let start = match key.number("Start") {
             Some(2) => Start::Automatic,
@@ -102,13 +104,17 @@ impl Manager {
             Some(4) => Start::Disabled,
             _ => return Err("invalid service Start".into()),
         };
-        let administrator = match key.values.get("Administrator") {
-            None => false,
-            Some(data) => match data.value {
-                Some(Bool(enabled)) => enabled,
-                _ => return Err("invalid service Administrator".into()),
-            },
+        let flag = |field: &str| -> Result<bool> {
+            match key.values.get(field) {
+                None => Ok(false),
+                Some(data) => match data.value {
+                    Some(Bool(enabled)) => Ok(enabled),
+                    _ => Err(format!("invalid service {field}").into()),
+                },
+            }
         };
+        let administrator = flag("Administrator")?;
+        let install_services = flag("InstallServices")?;
         let restart = match key.string("Restart") {
             None if !key.values.contains_key("Restart") => Restart::Never,
             Some("never") => Restart::Never,
@@ -123,18 +129,6 @@ impl Manager {
         } else {
             Privileges::empty()
         };
-        let mut dependencies = Vec::new();
-        for (_, dependency) in entries(key, "DependOnService") {
-            let Some(Str(dependency)) = dependency else {
-                return Err("invalid service dependency".into());
-            };
-            dependencies.push(
-                self.services
-                    .iter()
-                    .position(|s| s.unit.name == *dependency)
-                    .ok_or("missing service dependency")?,
-            );
-        }
         let mut devices = Vec::new();
         for (interface, rights) in entries(key, "Devices") {
             let interface = DeviceInterfaceId::new(interface).ok_or("invalid device interface")?;
@@ -144,7 +138,29 @@ impl Manager {
             let rights = ObjectRights::from_bits(*rights).ok_or("invalid device rights")?;
             devices.push((interface, rights));
         }
-        let context = create_context(image, privileges, &devices, &[&self.group])?;
+        let executable = if let Some(source) = source {
+            if administrator
+                || install_services
+                || !Privileges::REGISTRY_WRITE_SETTINGS.contains(privileges)
+                || devices
+                    .iter()
+                    .any(|(_, rights)| !ObjectRights::OBSERVE.contains(*rights))
+                || entries(key, "ObjectDirectories").any(|(_, id)| !matches!(id, Some(Str(_))))
+            {
+                return Err("service requests system-only permissions".into());
+            }
+            let bytes = read(source, MAX_IMAGE)?;
+            validate_image(&bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let context = create_context(
+            image,
+            privileges | Privileges::REGISTRY_READ_SYSTEM,
+            &devices,
+            &[&self.group],
+        )?;
         let private = Directory::Private.name()?;
         let mut created = Vec::new();
         let mut output = None;
@@ -177,7 +193,7 @@ impl Manager {
                     internal.set_access(Principal::Identity(&context), PUBLISH)?;
                 }
             }
-            if let Some(mut bytes) = executable {
+            if let Some(mut bytes) = executable.as_deref() {
                 let file = output.insert(File::open_with_flags(
                     image,
                     OpenFlags::CreateNew | OpenFlags::WriteOnly | OpenFlags::WriteThrough,
@@ -218,22 +234,56 @@ impl Manager {
                 .get("Parameters")
                 .map(Message::encode_to_vec)
                 .unwrap_or_default(),
-            dependencies,
+            dependencies: Vec::new(),
+            missing_dependencies: false,
             start,
             administrator,
+            install_services,
             restart,
         };
-        let index = self.services.len();
         self.services.push(Service {
             unit,
             active: None,
             launch_at: None,
             failures: 0,
+            waiters: Vec::new(),
         });
-        if start == Start::Automatic {
-            request_start(&mut self.services, index, Duration::ZERO);
-        }
         Ok(())
+    }
+
+    pub fn resolve_services(&mut self, definitions: &Key, order: &[&str], installed: Option<&str>) {
+        self.services
+            .sort_by_key(|s| order.iter().position(|&name| name == s.unit.name));
+        for index in 0..self.services.len() {
+            let (previous, rest) = self.services.split_at_mut(index);
+            let unit = &mut rest[0].unit;
+            unit.dependencies.clear();
+            let Some(key) = definitions.sub_keys.get(&unit.name) else {
+                unit.missing_dependencies = true;
+                continue;
+            };
+            unit.missing_dependencies = false;
+            for (_, dependency) in entries(key, "DependOnService") {
+                let Some(Str(name)) = dependency else {
+                    unit.missing_dependencies = true;
+                    break;
+                };
+                let Some(i) = previous.iter().position(|s| s.unit.name == *name) else {
+                    unit.missing_dependencies = true;
+                    break;
+                };
+                unit.dependencies.push(i);
+                unit.missing_dependencies |= previous[i].unit.start == Start::Disabled
+                    || previous[i].unit.missing_dependencies;
+            }
+            if unit.start == Start::Automatic && installed.is_none_or(|name| name == unit.name) {
+                if unit.missing_dependencies {
+                    log!("init: {} has unavailable dependencies", unit.name);
+                } else {
+                    request_start(&mut self.services, index, Duration::ZERO);
+                }
+            }
+        }
     }
 
     pub fn install(&mut self, payload: &[u8]) -> Result<()> {
@@ -245,10 +295,9 @@ impl Manager {
         if definitions.sub_keys.insert(name.clone(), key).is_some() {
             return Err("service or driver already installed".into());
         }
-        validate_services(&definitions)?;
-        let bytes = read(executable, MAX_IMAGE)?;
-        validate_image(&bytes)?;
-        self.register(&name, &definitions.sub_keys[&name], Some(&bytes))?;
+        let order = validate_services(&definitions, false)?;
+        self.register(&name, &definitions.sub_keys[&name], Some(executable))?;
+        self.resolve_services(&definitions, &order, Some(&name));
         log!("init: installed {name}");
         Ok(())
     }

@@ -15,8 +15,9 @@ use user_api::user_types::message::{MAX_MESSAGE_BYTES, MIN_QUEUE_SLOTS};
 use user_api::user_types::status::{CommonErr, SyscallError};
 use user_std_abi::{
     INVALID_ARGUMENT, INVALID_DATA, LaunchedProcess, NO_MEMORY, OBJECT_PROGRAM, OK,
-    QUEUE_SESSION_INFORMATION, QUEUE_SESSION_LAUNCH, QUEUE_WINDOW_MANAGER, SESSION_ACCESS_DENIED,
-    SESSION_INFO, SESSION_LAUNCH, SESSION_MEMBER, SESSION_NOT_FOUND, SESSION_TIMEOUT,
+    QUEUE_SESSION_INFORMATION, QUEUE_SESSION_LAUNCH, QUEUE_WINDOW_MANAGER, SERVICE_INSTALL,
+    SESSION_ACCESS_DENIED, SESSION_INFO, SESSION_INSTALL_DRIVER, SESSION_LAUNCH,
+    SESSION_LAUNCH_ELEVATED, SESSION_MEMBER, SESSION_NOT_FOUND, SESSION_TIMEOUT,
     SESSION_UNAVAILABLE, SESSION_WAIT, SESSION_WAIT_INFINITE, SessionInfo,
 };
 
@@ -37,7 +38,14 @@ fn request<const N: usize>(
     session: Option<SessionInfo>,
 ) -> Result<(u64, [u64; N]), u64> {
     let (endpoint, scope) = match (kind, session) {
-        (SESSION_LAUNCH | SESSION_WAIT, Some(info)) => (QUEUE_SESSION_LAUNCH, info.session_id),
+        (
+            SESSION_LAUNCH
+            | SESSION_LAUNCH_ELEVATED
+            | SESSION_INSTALL_DRIVER
+            | SESSION_WAIT
+            | SERVICE_INSTALL,
+            Some(info),
+        ) => (QUEUE_SESSION_LAUNCH, info.session_id),
         (SESSION_INFO | SESSION_MEMBER, None) => (QUEUE_SESSION_INFORMATION, 0),
         _ => return Err(INVALID_ARGUMENT),
     };
@@ -117,16 +125,6 @@ fn information(deadline: Duration) -> Result<SessionInfo, u64> {
     })
 }
 
-unsafe fn input<'a>(data: *const u8, len: usize) -> Result<&'a [u8], u64> {
-    if len == 0 {
-        return Ok(&[]);
-    }
-    if len > MAX_MESSAGE_BYTES as usize || data.is_null() {
-        return Err(INVALID_ARGUMENT);
-    }
-    Ok(unsafe { from_raw_parts(data, len) })
-}
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn session_launch(
     image: *const c_char,
@@ -139,51 +137,132 @@ unsafe extern "C" fn session_launch(
     environment_len: usize,
     out: *mut LaunchedProcess,
 ) -> u64 {
-    let launch = || {
-        let image = unsafe { input(image.cast(), image_len)? };
-        let cwd = unsafe { input(working_directory.cast(), working_directory_len)? };
-        let arguments = unsafe { input(arguments, arguments_len)? };
-        let environment = unsafe { input(environment, environment_len)? };
-        let len = 16 + image.len() + cwd.len() + arguments.len() + environment.len();
-        if len > MAX_MESSAGE_BYTES as usize
-            || image.is_empty()
-            || !matches!(cwd, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
-            || image.contains(&0)
-            || cwd.contains(&0)
-            || from_utf8(image).is_err()
-            || from_utf8(cwd).is_err()
-        {
-            return Err(INVALID_ARGUMENT);
-        }
+    let fields = [
+        (image.cast(), image_len),
+        (working_directory.cast(), working_directory_len),
+        (arguments, arguments_len),
+        (environment, environment_len),
+    ];
+    unsafe { launch_process(SESSION_LAUNCH, fields, out) }
+}
 
-        let mut local = [0; 512];
-        let reservation;
-        let packet = if len <= local.len() {
-            &mut local[..len]
-        } else {
-            reservation = Reservation::reserve(len, len).map_err(|_| NO_MEMORY)?;
-            unsafe {
-                reservation.as_ptr().write_bytes(0, len);
-                from_raw_parts_mut(reservation.as_ptr(), len)
-            }
-        };
-        let (header, mut payload) = packet.split_at_mut(16);
-        let (lengths, _) = header.as_chunks_mut::<4>();
-        for (size, field) in lengths.iter_mut().zip([image, cwd, arguments, environment]) {
-            *size = (field.len() as u32).to_le_bytes();
-            let (dest, rest) = payload.split_at_mut(field.len());
-            dest.copy_from_slice(field);
-            payload = rest;
-        }
-        let deadline = monotonic().map_err(status)? + TIMEOUT;
-        let info = information(deadline)?;
-        let (_, [id, pid]) = request(SESSION_LAUNCH, packet, Some(deadline), Some(info))?;
+#[unsafe(no_mangle)]
+unsafe extern "C" fn session_launch_elevated(
+    image: *const c_char,
+    image_len: usize,
+    working_directory: *const c_char,
+    working_directory_len: usize,
+    arguments: *const u8,
+    arguments_len: usize,
+    environment: *const u8,
+    environment_len: usize,
+    out: *mut LaunchedProcess,
+) -> u64 {
+    let fields = [
+        (image.cast(), image_len),
+        (working_directory.cast(), working_directory_len),
+        (arguments, arguments_len),
+        (environment, environment_len),
+    ];
+    unsafe { launch_process(SESSION_LAUNCH_ELEVATED, fields, out) }
+}
+
+unsafe fn launch_process(
+    kind: u32,
+    inputs: [(*const u8, usize); 4],
+    out: *mut LaunchedProcess,
+) -> u64 {
+    let launch = || {
+        let [id, pid] = unsafe { submit_launch_request(kind, inputs)? };
         if id == 0 || pid == 0 {
             return Err(INVALID_DATA);
         }
         Ok(LaunchedProcess { id, pid })
     };
     unsafe { output(out, launch) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn session_install_driver(
+    manifest_path: *const c_char,
+    manifest_len: usize,
+    image_path: *const c_char,
+    image_len: usize,
+) -> u64 {
+    let fields = [
+        (image_path.cast(), image_len),
+        (manifest_path.cast(), manifest_len),
+    ];
+    match unsafe { submit_launch_request(SESSION_INSTALL_DRIVER, fields) } {
+        Ok([]) => OK,
+        Err(code) => code,
+    }
+}
+
+unsafe fn submit_launch_request<const N: usize, const M: usize>(
+    kind: u32,
+    inputs: [(*const u8, usize); N],
+) -> Result<[u64; M], u64> {
+    let header_len = N * 4;
+    let mut len = header_len;
+    let mut fields = [&[][..]; N];
+    for (index, (field, (data, size))) in fields.iter_mut().zip(inputs).enumerate() {
+        if index < 2 && !(1..=4096).contains(&size) {
+            return Err(INVALID_ARGUMENT);
+        }
+        if size == 0 {
+            continue;
+        }
+        if size > MAX_MESSAGE_BYTES as usize - len || data.is_null() {
+            return Err(INVALID_ARGUMENT);
+        }
+        *field = unsafe { from_raw_parts(data, size) };
+        if index < 2 {
+            let path = from_utf8(field).map_err(|_| INVALID_ARGUMENT)?;
+            let absolute = matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+            if path.contains('\0') || ((index == 1 || kind == SESSION_INSTALL_DRIVER) && !absolute)
+            {
+                return Err(INVALID_ARGUMENT);
+            }
+            if kind == SESSION_INSTALL_DRIVER
+                && (path.ends_with(['/', '\\', '.', ' '])
+                    || path[3..].contains([':', '*', '?', '"', '<', '>', '|'])
+                    || path.chars().any(char::is_control))
+            {
+                return Err(INVALID_ARGUMENT);
+            }
+        }
+        len += size;
+    }
+
+    let mut local = [0; 512];
+    let reservation;
+    let packet = if len <= local.len() {
+        &mut local[..len]
+    } else {
+        reservation = Reservation::reserve(len, len).map_err(|_| NO_MEMORY)?;
+        unsafe {
+            reservation.as_ptr().write_bytes(0, len);
+            from_raw_parts_mut(reservation.as_ptr(), len)
+        }
+    };
+    let (header, mut payload) = packet.split_at_mut(header_len);
+    let (lengths, _) = header.as_chunks_mut::<4>();
+    for (size, field) in lengths.iter_mut().zip(fields) {
+        *size = (field.len() as u32).to_le_bytes();
+        let (dest, rest) = payload.split_at_mut(field.len());
+        dest.copy_from_slice(field);
+        payload = rest;
+    }
+    submit(kind, packet)
+}
+
+pub(super) fn submit<const N: usize>(kind: u32, packet: &[u8]) -> Result<[u64; N], u64> {
+    let deadline = monotonic().map_err(status)? + TIMEOUT;
+    let info = information(deadline)?;
+    let deadline = (kind == SESSION_LAUNCH).then_some(deadline);
+    let (_, words) = request(kind, packet, deadline, Some(info))?;
+    Ok(words)
 }
 
 #[unsafe(no_mangle)]

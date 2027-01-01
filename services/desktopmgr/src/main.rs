@@ -7,7 +7,6 @@ mod input;
 
 use desktop::{Desktop, MAX_WINDOWS};
 use input::{Binding, notify, stream};
-use registry_format::{Key, Message as _};
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -19,11 +18,12 @@ use user_api::io::{BlockingQueue, IoDomain, Operation};
 use user_api::memory::View;
 use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::{ObjectRights, Principal};
+use user_api::system::registry_watch;
 use user_api::user_types::device::display::DisplayMode;
 use user_api::user_types::object::QueueOwner;
 use user_api::{Handle, thread};
 use user_rt::{Dispatcher, Startup, spawn_thread};
-use user_std::input::{CursorImage, input_notifications};
+use user_std::input::{CURSORS, CursorImage, input_notifications};
 use user_std::io::Events;
 use user_std::ipc::{Packet, words};
 use user_std::object::Endpoint;
@@ -43,7 +43,8 @@ const LOGIN_EXIT: u64 = 5;
 const CONTROL: u64 = 6;
 const PRESENTATION: u64 = 7;
 const REDRAW: u64 = 8;
-const WINDOWS: u64 = 9;
+const CURSOR_CHANGE: u64 = 9;
+const WINDOWS: u64 = 10;
 const WINDOW_EXIT: u64 = 1 << 63;
 
 struct Output {
@@ -114,10 +115,11 @@ impl Drop for DesktopManager {
     }
 }
 
-fn run(startup: Startup<'_>, service: Service) -> Result<()> {
+fn run(_startup: Startup<'_>, service: Service) -> Result<()> {
     let domain = IoDomain::new(0)?;
-    let parameters = Key::decode(startup.environment)?;
-    let cursor_image = Arc::new(CursorImage::load(parameters.string("Cursor"))?);
+    let changes = MessageQueue::create(QueueConfig::new(4, 4096))?;
+    registry_watch(CURSORS, &changes)?;
+    let cursor_image = Arc::new(CursorImage::load("Arrow")?);
     let mut dispatcher = Dispatcher::<DesktopManager>::with_domain(
         &domain,
         MAX_DESKTOPS + MAX_WINDOWS + WINDOWS as usize,
@@ -138,6 +140,21 @@ fn run(startup: Startup<'_>, service: Service) -> Result<()> {
     let repaint = redraw.handle().duplicate(ObjectRights::SUBMIT)?;
     dispatcher.on_queue(REDRAW, redraw, |_, _, queue| {
         while queue.discard()? {}
+        Ok(())
+    })?;
+    dispatcher.on_queue(CURSOR_CHANGE, changes, |manager, _, queue| {
+        while queue.discard()? {}
+        match CursorImage::load("Arrow") {
+            Ok(image) => {
+                manager.cursor_image = Arc::new(image);
+                for output in manager.outputs.values_mut() {
+                    if let Frame::Presented(mode) = output.frame {
+                        output.frame = Frame::Ready(mode);
+                    }
+                }
+            }
+            Err(error) => user_std::log!("cursor reload failed: {error}"),
+        }
         Ok(())
     })?;
     dispatcher.before_wait(DesktopManager::render);

@@ -1,6 +1,7 @@
 use crate::io::{domain, status};
 use crate::object::{borrow, open};
 use crate::output;
+use crate::session;
 use core::ffi::c_char;
 use core::slice::from_raw_parts;
 use core::str::from_utf8;
@@ -10,10 +11,11 @@ use user_api::object::ObjectRights;
 use user_api::user_sys::sys_create_mq;
 use user_api::user_types::message::{MIN_QUEUE_SLOTS, QueueLayout};
 use user_api::user_types::object::QueueOwner;
-use user_api::user_types::status::is_err;
+use user_api::user_types::status::{CommonErr, SyscallError, is_err};
 use user_std_abi::{
-    INVALID_ARGUMENT, INVALID_DATA, OBJECT_PROGRAM, OK, QUEUE_INIT_CONTROL, SERVICE_INBOX,
-    SERVICE_INSTALL, SERVICE_READY, SERVICE_SUPERVISOR_EXIT, ServiceInfo,
+    INVALID_ARGUMENT, INVALID_DATA, OBJECT_PROGRAM, OK, QUEUE_INIT_CONTROL, QUEUE_INIT_INFORMATION,
+    SERVICE_INBOX, SERVICE_INSTALL, SERVICE_INSTALL_FAILED, SERVICE_READY, SERVICE_START,
+    SERVICE_START_FAILED, SERVICE_SUPERVISOR_EXIT, ServiceInfo,
 };
 
 #[unsafe(no_mangle)]
@@ -67,56 +69,94 @@ unsafe extern "C" fn service_install(
     executable: *const c_char,
     executable_len: usize,
 ) -> u64 {
-    let install = || {
-        let mut paths = [0u8; 8193];
-        for (pointer, len, offset) in [
-            (manifest, manifest_len, 0),
-            (executable, executable_len, manifest_len.saturating_add(1)),
-        ] {
-            if pointer.is_null() || !(1..=4096).contains(&len) {
-                return Err(INVALID_ARGUMENT);
-            }
-            let input = unsafe { from_raw_parts(pointer.cast::<u8>(), len) };
-            if input.contains(&0) || from_utf8(input).is_err() {
-                return Err(INVALID_ARGUMENT);
-            }
-            paths[offset..offset + len].copy_from_slice(input);
+    let mut paths = [0u8; 8193];
+    for (pointer, len, offset) in [
+        (manifest, manifest_len, 0),
+        (executable, executable_len, manifest_len.saturating_add(1)),
+    ] {
+        if pointer.is_null() || !(1..=4096).contains(&len) {
+            return INVALID_ARGUMENT;
         }
-        let control = open(QUEUE_INIT_CONTROL, 0, ObjectRights::SUBMIT)?;
-        let pid = control.query::<QueueOwner>().map_err(status)?.pid;
-        let supervisor = open(OBJECT_PROGRAM, pid, ObjectRights::WAIT)?;
-        let mut reply = MessageQueue::create(QueueConfig::new(MIN_QUEUE_SLOTS, 64)).map_err(status)?;
-        let data = &paths[..manifest_len + 1 + executable_len];
-        Message::new(SERVICE_INSTALL, data, &[Grant::queue(reply.handle())])
-            .and_then(|request| request.send(&control))
-            .map_err(status)?;
-        let mut event = 0;
-        let result = unsafe {
-            service_wait(
-                supervisor.as_raw(),
-                reply.handle().as_raw(),
-                reply.consumed(),
-                &raw mut event,
-            )
-        };
-        if result != OK {
-            return Err(result);
+        let input = unsafe { from_raw_parts(pointer.cast::<u8>(), len) };
+        if input.contains(&0) || from_utf8(input).is_err() {
+            return INVALID_ARGUMENT;
         }
-        let message = reply.receive().map_err(status)?.ok_or(INVALID_DATA)?;
-        let header = message.descriptor();
-        if event != SERVICE_INBOX
-            || header.sender != pid
-            || header.kind != SERVICE_INSTALL
-            || header.flags != 0
-            || header.count != 0
-        {
-            return Err(INVALID_DATA);
-        }
-        Ok(u64::from_le_bytes(
-            message.payload().try_into().map_err(|_| INVALID_DATA)?,
-        ))
+        paths[offset..offset + len].copy_from_slice(input);
+    }
+    let data = &paths[..manifest_len + 1 + executable_len];
+    request(SERVICE_INSTALL, data).unwrap_or_else(|error| error)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn service_start(name: *const c_char, length: usize) -> u64 {
+    if name.is_null() || !(1..=64).contains(&length) {
+        return INVALID_ARGUMENT;
+    }
+    let name = unsafe { from_raw_parts(name.cast::<u8>(), length) };
+    if name.contains(&0) || from_utf8(name).is_err() {
+        return INVALID_ARGUMENT;
+    }
+    request(SERVICE_START, name).unwrap_or_else(|error| error)
+}
+
+fn request(kind: u32, data: &[u8]) -> Result<u64, u64> {
+    let endpoint = match kind {
+        SERVICE_INSTALL => QUEUE_INIT_CONTROL,
+        SERVICE_START => QUEUE_INIT_INFORMATION,
+        _ => return Err(INVALID_ARGUMENT),
     };
-    install().unwrap_or_else(|error| error)
+    let target = match open(endpoint, 0, ObjectRights::SUBMIT) {
+        Ok(target) => target,
+        Err(code)
+            if kind == SERVICE_INSTALL
+                && matches!(
+                    SyscallError::decode(code),
+                    Some(SyscallError::Common(CommonErr::AccessDenied, _))
+                ) =>
+        {
+            let [] = session::submit(kind, data)?;
+            return Ok(OK);
+        }
+        Err(code) => return Err(code),
+    };
+    let pid = target.query::<QueueOwner>().map_err(status)?.pid;
+    let supervisor = open(OBJECT_PROGRAM, pid, ObjectRights::WAIT)?;
+    let mut reply = MessageQueue::create(QueueConfig::new(MIN_QUEUE_SLOTS, 64)).map_err(status)?;
+    Message::new(kind, data, &[Grant::queue(reply.handle())])
+        .and_then(|message| message.send(&target))
+        .map_err(status)?;
+    let mut event = 0;
+    let result = unsafe {
+        service_wait(
+            supervisor.as_raw(),
+            reply.handle().as_raw(),
+            reply.consumed(),
+            &raw mut event,
+        )
+    };
+    if result != OK {
+        return Err(result);
+    }
+    if event == SERVICE_SUPERVISOR_EXIT {
+        return Err(if kind == SERVICE_START {
+            SERVICE_START_FAILED
+        } else {
+            SERVICE_INSTALL_FAILED
+        });
+    }
+    let message = reply.receive().map_err(status)?.ok_or(INVALID_DATA)?;
+    let header = message.descriptor();
+    if event != SERVICE_INBOX
+        || header.sender != pid
+        || header.kind != kind
+        || header.flags != 0
+        || header.count != 0
+    {
+        return Err(INVALID_DATA);
+    }
+    Ok(u64::from_le_bytes(
+        message.payload().try_into().map_err(|_| INVALID_DATA)?,
+    ))
 }
 
 #[unsafe(no_mangle)]

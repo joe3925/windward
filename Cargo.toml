@@ -26,11 +26,11 @@ repository = "https://github.com/joe3925/windward"
 publish = false
 
 [workspace.dependencies]
-registry_format = { git = "https://github.com/joe3925/rustOS", rev = "42b6eb4f426c60cf116db74593dc462b19fcc3d3" }
+registry_format = { git = "https://github.com/joe3925/rustOS", rev = "0d312dd1d3559fb0f4a39711f4a6258734e9be4b" }
 user_rt = { path = "libs/user_rt" }
 windward_protocol = { path = "libs/protocol" }
 windward_util = { path = "util" }
-user_api = { git = "https://github.com/joe3925/rustOS", rev = "42b6eb4f426c60cf116db74593dc462b19fcc3d3", default-features = false }
+user_api = { git = "https://github.com/joe3925/rustOS", rev = "0d312dd1d3559fb0f4a39711f4a6258734e9be4b", default-features = false }
 user_std_abi = { path = "libs/user_std/abi" }
 user_std = { path = "libs/user_std", default-features = false }
 

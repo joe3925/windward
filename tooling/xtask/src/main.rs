@@ -3,8 +3,8 @@ mod installer;
 
 use object::Architecture;
 use registry_format::{
-    Key, RegistrySnapshot, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS, WAL_PATH, encode_frame,
-    recover,
+    Key, Registry, RegistrySnapshot, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS, WAL_PATH,
+    encode_frame, recover,
 };
 use std::collections::BTreeSet;
 use std::env::args_os;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use user_api::user_types::device::display::MONITOR_INTERFACE;
 use windward_util::{
-    MAX_IMAGE, MAX_MANIFEST, image_name, parse, validate_image, validate_services,
+    MAX_IMAGE, MAX_MANIFEST, image_name, parse, set_values, validate_image, validate_services,
 };
 
 fn read_optional(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -100,10 +100,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err("usage: cargo xtask installer [--help]\n       cargo xtask register-services <offline-system-root> [exe-directory]\n       cargo xtask install-service <offline-system-root> <manifest.toml> <executable.exe>".into()),
     };
-    apply_services(Path::new(root), packages, mode)
+    apply_services(Path::new(root), packages, mode, Vec::new())
 }
 
-fn apply_services(root: &Path, packages: Vec<Service>, mode: Mode) -> Result<(), Box<dyn Error>> {
+fn registry_key<'a>(registry: &'a mut Registry, path: &str) -> Result<&'a mut Key, Box<dyn Error>> {
+    let mut parts = path.split(['/', '\\']);
+    if path.len() > 4096
+        || parts.clone().count() > 32
+        || parts
+            .clone()
+            .any(|part| matches!(part, "" | "." | "..") || part.contains('\0'))
+    {
+        return Err(format!("invalid registry path {path}").into());
+    }
+    let mut key = registry
+        .root
+        .entry(parts.next().unwrap().into())
+        .or_default();
+    for part in parts {
+        key = key.sub_keys.entry(part.into()).or_default();
+    }
+    Ok(key)
+}
+
+fn apply_services(
+    root: &Path,
+    packages: Vec<Service>,
+    mode: Mode,
+    registry: Vec<installer::RegistryEntry>,
+) -> Result<(), Box<dyn Error>> {
     let system = if root.join("System").is_dir() {
         root.join("System")
     } else {
@@ -122,19 +147,18 @@ fn apply_services(root: &Path, packages: Vec<Service>, mode: Mode) -> Result<(),
     let wal = read_optional(&path(WAL_PATH))?;
     let mut recovered = recover([&first, &second], &wal)
         .map_err(|error| format!("cannot recover registry under {} ({error})", root.display()))?;
-    let mut parts = SERVICES_ROOT.split('/');
-    let mut services = recovered
-        .registry
-        .root
-        .entry(parts.next().unwrap().into())
-        .or_default();
-    for part in parts {
-        services = services.sub_keys.entry(part.into()).or_default();
+    let mut updated = Vec::new();
+    for entry in registry {
+        set_values(
+            registry_key(&mut recovered.registry, &entry.path)?,
+            entry.values,
+        )?;
+        updated.push(entry.path);
     }
+    let services = registry_key(&mut recovered.registry, SERVICES_ROOT)?;
 
     let mut copies = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut updated = Vec::new();
     for Service {
         name,
         key,
@@ -198,7 +222,7 @@ fn apply_services(root: &Path, packages: Vec<Service>, mode: Mode) -> Result<(),
             updated.push(name);
         }
     }
-    validate_services(services)?;
+    validate_services(services, true)?;
 
     let target = if matches!(mode, Mode::Seed(_)) {
         &snapshots[recovered.slot]

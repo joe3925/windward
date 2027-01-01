@@ -24,6 +24,10 @@ pub const SERVICE_STOP: u32 = 8;
 pub const SERVICE_RESTART: u32 = 9;
 pub const SERVICE_INSTALL: u32 = 12;
 pub const SERVICE_INSTALL_FAILED: u64 = 0xc000_0142;
+pub const SERVICE_START_FAILED: u64 = 0xc000_0143;
+pub const SERVICE_DISABLED: u64 = 0xc000_041f;
+pub const SERVICE_NOT_FOUND: u64 = 0xc000_0420;
+pub const SERVICE_DEPENDENCY_FAILED: u64 = 0xc000_0421;
 pub const SERVICE_ADMIN_REQUIRED: u64 = 0xc000_0061;
 
 pub const SERVICE_INBOX: u32 = 0;
@@ -33,6 +37,8 @@ pub const SESSION_LAUNCH: u32 = 0x500;
 pub const SESSION_WAIT: u32 = 0x501;
 pub const SESSION_INFO: u32 = 0x502;
 pub const SESSION_MEMBER: u32 = 0x503;
+pub const SESSION_LAUNCH_ELEVATED: u32 = 0x525;
+pub const SESSION_INSTALL_DRIVER: u32 = 0x52c;
 pub const SESSION_WAIT_INFINITE: u64 = u64::MAX;
 
 pub const HANDLER_LAST: u32 = 0;

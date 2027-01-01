@@ -21,8 +21,10 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "auth"
 version = "0.1.0"
 dependencies = [
+ "user_api",
  "user_rt",
  "user_std",
+ "windward_protocol",
 ]
 
 [[package]]
@@ -128,7 +130,6 @@ dependencies = [
 name = "desktopmgr"
 version = "0.1.0"
 dependencies = [
- "registry_format",
  "spin",
  "user_api",
  "user_rt",
@@ -333,7 +334,6 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "embedded-graphics",
- "registry_format",
  "serde",
  "starry-fatfs",
  "toml 0.9.12+spec-1.1.0",
@@ -736,11 +736,16 @@ dependencies = [
 name = "sessionmgr"
 version = "0.1.0"
 dependencies = [
+ "object",
  "registry_format",
+ "serde",
+ "spin",
+ "toml 0.9.12+spec-1.1.0",
  "user_api",
  "user_rt",
  "user_std",
  "windward_protocol",
+ "windward_util",
 ]
 
 [[package]]
@@ -923,6 +928,7 @@ name = "user_std"
 version = "0.1.0"
 dependencies = [
  "quote",
+ "registry_format",
  "syn 2.0.119",
  "user_api",
  "user_std_abi",

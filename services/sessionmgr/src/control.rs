@@ -1,12 +1,15 @@
+use crate::approval::Approval;
 use crate::ipc::respond;
-use crate::processes::{Command, DesktopState, LAUNCH, Processes, Role, State};
+use crate::processes::{Command, DesktopState, LAUNCH, Owner, Processes, Role, State};
 use crate::screen::Screen;
 use crate::{DESKTOP_EXIT, Manager};
+use alloc::string::String;
 use core::str::from_utf8;
 use core::time::Duration;
 use user_api::Handle;
 use user_api::message::Message;
 use user_api::object::{ObjectRights, Principal};
+use user_api::security::{Privileges, create_context};
 use user_api::user_types::object::QueueOwner;
 use user_rt::Dispatcher;
 use user_std::ipc::{Packet, words};
@@ -15,13 +18,15 @@ use user_std::object::{Directory, Endpoint};
 use user_std::process::open_process;
 use user_std::service::Result;
 use windward_protocol::session::{
-    AUTH_BEGIN, AUTH_CANCEL, AUTH_PENDING, AUTH_RESULT, DESKTOP_CLOSED, DESKTOP_READY, FULLSCREEN,
-    LOCK, LOGIN_PID, LOGOUT, PROMPT, REGISTER, SWITCH,
+    APPROVAL_CHALLENGE, APPROVAL_DECISION, APPROVAL_READY, AUTH_BEGIN, AUTH_CANCEL, AUTH_PENDING,
+    AUTH_RESULT, DESKTOP_CLOSED, DESKTOP_READY, FULLSCREEN, LOCK, LOGIN_PID, LOGOUT, PROMPT,
+    REGISTER, SWITCH,
 };
 
 #[derive(Default)]
 pub struct Control {
     pub active: Option<u64>,
+    pub approval: Option<Approval>,
     pub screen: Screen,
     pub auth: u64,
     pub login: u64,
@@ -44,6 +49,18 @@ struct Attempt {
 }
 
 impl Control {
+    pub fn allocate_session(&mut self) -> Option<u64> {
+        loop {
+            self.last_session = self.last_session.checked_add(1).filter(|id| *id < LAUNCH)?;
+            if Directory::Session
+                .open(self.last_session, ObjectRights::OBSERVE)
+                .is_err()
+            {
+                return Some(self.last_session);
+            }
+        }
+    }
+
     pub fn set_inbox(&mut self, endpoint: Endpoint, pid: u64, inbox: Option<Handle>) {
         self.cancel();
         if endpoint == Endpoint::Login {
@@ -144,7 +161,13 @@ impl Control {
             processes.desktop_process = Some(process);
             self.desktop_control = Some(control);
         }
-        let show_desktop = match self.active {
+        self.update_approval(processes, dispatcher, now, None);
+        let selected = self
+            .approval
+            .as_ref()
+            .and_then(Approval::selected_desktop)
+            .or(self.active);
+        let show_desktop = match selected {
             None => self.login_inbox.is_some(),
             Some(id) => processes.sessions[&id]
                 .desktop
@@ -156,7 +179,7 @@ impl Control {
         } else {
             0
         };
-        self.screen.select(desktop, self.active);
+        self.screen.select(desktop, selected);
         self.screen.update(dispatcher, now)?;
         processes.maintain(
             dispatcher,
@@ -249,12 +272,18 @@ impl Control {
                     }
                     self.lock(processes);
                 }
-                FULLSCREEN => {
+                FULLSCREEN
+                    if self
+                        .approval
+                        .as_ref()
+                        .and_then(Approval::selected_desktop)
+                        .is_none() =>
+                {
                     if let Some([target, output, writer]) = words(&data)
                         && target == id
                         && (writer == 0
                             || session.processes.get(&writer).is_some_and(|m| {
-                                matches!(m.role, Role::Application(_)) && m.inbox.is_some()
+                                matches!(m.role, Role::Application { .. }) && m.inbox.is_some()
                             }))
                         && let Some(target) = self.screen.outputs.get_mut(&output)
                     {
@@ -266,6 +295,19 @@ impl Control {
             return;
         }
         if self.shutdown {
+            return;
+        }
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|p| p.provider_pid == sender)
+            && matches!(
+                kind,
+                APPROVAL_CHALLENGE | APPROVAL_READY | APPROVAL_DECISION
+            )
+            && attachment.is_none()
+        {
+            self.update_approval(processes, dispatcher, now, Some((kind, &data)));
             return;
         }
         if sender == self.login {
@@ -346,37 +388,38 @@ impl Control {
             if user.trim().is_empty() || user.chars().any(char::is_control) {
                 return;
             }
-            let existing = processes.sessions.iter().find(|(_, s)| s.user == user);
+            let existing = processes
+                .sessions
+                .iter()
+                .find(|(_, s)| matches!(&s.owner, Owner::User(name) if name == user));
             let id = if let Some((&id, session)) = existing {
                 if session.state != State::Locked || session.desktop.is_some() != graphical {
                     return;
                 }
                 id
             } else {
-                loop {
-                    let Some(id) = self.last_session.checked_add(1).filter(|id| *id < LAUNCH)
-                    else {
-                        return;
-                    };
-                    self.last_session = id;
-                    if Directory::Session.open(id, ObjectRights::OBSERVE).is_err() {
-                        break;
-                    }
-                }
-                let id = self.last_session;
-                if let Err(error) = processes.create(dispatcher, id, user, graphical) {
+                let Some(id) = self.allocate_session() else {
+                    return;
+                };
+                if let Err(error) =
+                    processes.create(dispatcher, id, Owner::User(String::from(user)), graphical)
+                {
                     log!("sessionmgr: could not create session ({error})");
                     return;
                 }
                 if !graphical && let Some(terminal) = processes.terminal.clone() {
                     let directory = processes.working_directory.clone();
                     let command = Command {
-                        image: &terminal,
                         directory: &directory,
                         arguments: &[],
                         environment: &[],
                     };
-                    if let Err(error) = processes.spawn(dispatcher, id, Role::Terminal, command) {
+                    let launch = create_context(&terminal, Privileges::empty(), &[], &[])
+                        .map_err(Into::into)
+                        .and_then(|context| {
+                            processes.spawn(dispatcher, id, Role::Terminal, context, command)
+                        });
+                    if let Err(error) = launch {
                         log!("sessionmgr: could not start terminal ({error})");
                         if let Some(session) = processes.sessions.get_mut(&id) {
                             session.withdraw(now);

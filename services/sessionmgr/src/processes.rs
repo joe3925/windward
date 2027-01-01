@@ -7,14 +7,14 @@ use core::time::Duration;
 use user_api::Handle;
 use user_api::io::{BlockingQueue, Operation};
 use user_api::message::{Message, QueueConfig};
-use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_api::object::{ObjectRights, Principal};
 use user_api::process::{self, Child, Launch, ProcessExitStatus};
-use user_api::security::{Privileges, create_context};
 use user_api::system::monotonic;
+use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_rt::Dispatcher;
 use user_std::log;
 use user_std::object::{Directory, Endpoint};
+use user_std::process::open_process;
 use user_std::service::{Result, SHUTDOWN};
 use windward_protocol::session::{CLOSE_DESKTOP, CREATE_DESKTOP, MAX_DESKTOPS};
 
@@ -26,7 +26,7 @@ const GRACE: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
     Terminal,
-    Application(u64),
+    Application { launch: u64, elevated: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,8 +73,13 @@ pub struct Desktop {
     pub retry_at: Duration,
 }
 
+pub enum Owner {
+    User(String),
+    Approval(u64),
+}
+
 pub struct Session {
-    pub user: String,
+    pub owner: Owner,
     pub state: State,
     pub directory: Handle,
     pub desktop: Option<Desktop>,
@@ -109,7 +114,6 @@ pub struct Processes {
 }
 
 pub struct Command<'a> {
-    pub image: &'a str,
     pub directory: &'a str,
     pub arguments: &'a [u8],
     pub environment: &'a [u8],
@@ -120,7 +124,7 @@ impl Processes {
         &mut self,
         dispatcher: &mut Dispatcher<Manager>,
         id: u64,
-        user: &str,
+        owner: Owner,
         graphical: bool,
     ) -> Result<()> {
         if id == 0 || id >= LAUNCH || self.sessions.contains_key(&id) {
@@ -133,7 +137,6 @@ impl Processes {
         let desktop_name = graphical.then(|| Directory::Desktop.name()).transpose()?;
         let directory = self.root.create_directory(&name)?;
         let setup = (|| -> Result<_> {
-            let launch = Endpoint::SessionLaunch.publish(id, Principal::Everyone, QueueConfig::new(128, MAX_MESSAGE_BYTES))?;
             let desktop = if let Some(component) = &desktop_name {
                 let child = directory.create_directory(component)?;
                 child.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
@@ -145,10 +148,27 @@ impl Processes {
             } else {
                 None
             };
-            dispatcher.on_message(LAUNCH | id, launch, move |state, dispatcher, packet| {
-                state.processes.request(dispatcher, packet, Some(id));
-                Ok(())
-            })?;
+            match owner {
+                Owner::User(_) => {
+                    let launch = Endpoint::SessionLaunch.publish(
+                        id,
+                        Principal::Everyone,
+                        QueueConfig::new(128, MAX_MESSAGE_BYTES),
+                    )?;
+                    dispatcher.on_message(
+                        LAUNCH | id,
+                        launch,
+                        move |state, dispatcher, packet| {
+                            state.request(dispatcher, packet, Some(id));
+                            Ok(())
+                        },
+                    )?;
+                }
+                Owner::Approval(pid) => {
+                    let provider = open_process(pid)?;
+                    directory.set_access(Principal::Process(&provider), ObjectRights::TRAVERSE)?;
+                }
+            }
             Ok(desktop)
         })();
         let desktop = match setup {
@@ -164,7 +184,7 @@ impl Processes {
         self.sessions.insert(
             id,
             Session {
-                user: String::from(user),
+                owner,
                 state: State::Starting,
                 directory,
                 desktop,
@@ -181,16 +201,19 @@ impl Processes {
         dispatcher: &mut Dispatcher<Manager>,
         id: u64,
         role: Role,
+        context: Handle,
         command: Command<'_>,
     ) -> Result<u64> {
         if self.membership.len() >= self.limit {
             return Err("session process limit reached".into());
         }
         let session = self.sessions.get_mut(&id).ok_or("unknown session")?;
-        if session.state == State::Closing || session.processes.values().any(|m| m.role == role) {
+        if !matches!(session.owner, Owner::User(_))
+            || session.state == State::Closing
+            || session.processes.values().any(|m| m.role == role)
+        {
             return Err("session cannot accept this process".into());
         }
-        let context = create_context(command.image, Privileges::empty(), &[], &[])?;
         let launch = Launch::with_context(&context)
             .working_directory(command.directory)?
             .arguments(command.arguments)
@@ -229,7 +252,7 @@ impl Processes {
                 );
                 processes.tickets.retain(|_, ticket| ticket.owner != pid);
                 match member.role {
-                    Role::Application(launch) => {
+                    Role::Application { launch, .. } => {
                         for output in controller.screen.outputs.values_mut() {
                             if output.fullscreen == pid {
                                 output.set_writer(0);
@@ -307,7 +330,10 @@ impl Processes {
                 && let (Some(queue), Some(process)) = (control, &self.desktop_process)
                 && now >= desktop.retry_at
             {
-                if closing && desktop.state != DesktopState::Detached {
+                if closing
+                    && session.withdraw_until.is_none()
+                    && desktop.state != DesktopState::Detached
+                {
                     if respond(queue, CLOSE_DESKTOP, [id]) {
                         desktop.state = DesktopState::Closing;
                     }
@@ -331,7 +357,9 @@ impl Processes {
             if !closing || !session.processes.is_empty() || session.withdraw_until.is_some() {
                 continue;
             }
-            dispatcher.cancel(LAUNCH | id)?;
+            if matches!(session.owner, Owner::User(_)) {
+                dispatcher.cancel(LAUNCH | id)?;
+            }
             if let Some(desktop) = &session.desktop {
                 if desktop.state != DesktopState::Detached
                     || session

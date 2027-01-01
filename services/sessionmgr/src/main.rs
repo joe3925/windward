@@ -2,7 +2,9 @@
 
 extern crate alloc;
 
+mod approval;
 mod control;
+mod image;
 mod ipc;
 mod processes;
 mod screen;
@@ -36,6 +38,7 @@ const AUTH_EXIT: u64 = 5;
 const DISPLAY_EXIT: u64 = 6;
 const DESKTOP_EXIT: u64 = 7;
 const LOGIN_EXIT: u64 = 8;
+const IMAGE_READY: u64 = 9;
 
 struct Manager {
     controller: Control,
@@ -94,8 +97,13 @@ fn run(startup: Startup<'_>, service: Service) -> Result<()> {
         while queue.discard()? {}
         Ok(())
     })?;
+    let prepared = MessageQueue::create(QueueConfig::new(4, 8))?;
+    dispatcher.on_queue(IMAGE_READY, prepared, |_, _, queue| {
+        while queue.discard()? {}
+        Ok(())
+    })?;
     dispatcher.on_message(INFORMATION, information, |state, dispatcher, packet| {
-        state.processes.request(dispatcher, packet, None);
+        state.request(dispatcher, packet, None);
         Ok(())
     })?;
     dispatcher.on_queue(CONTROL, control, |state, dispatcher, queue| {

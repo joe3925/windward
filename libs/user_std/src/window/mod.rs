@@ -5,7 +5,7 @@ use crate::io::Events;
 use crate::object::Endpoint;
 use crate::process::open_process;
 use crate::service::Result;
-use crate::session;
+use crate::session::{self, SessionInfo};
 use alloc::vec::Vec;
 use core::time::Duration;
 pub use raw::RawInput;
@@ -62,6 +62,10 @@ fn receive(queue: &mut MessageQueue, pid: u64) -> Result<Option<Received<'_>>> {
 
 impl Window {
     pub fn create(bounds: Bounds) -> Result<Self> {
+        Self::create_in(session::info()?, bounds)
+    }
+
+    pub fn create_in(session: SessionInfo, bounds: Bounds) -> Result<Self> {
         if bounds.width == 0
             || bounds.height == 0
             || bounds.width > i32::MAX as u32
@@ -69,7 +73,6 @@ impl Window {
         {
             return Err(Error::InvalidArgument.into());
         }
-        let session = session::info()?;
         let manager = Endpoint::WindowManager.open(session.session_id)?;
         let pid = manager.query::<QueueOwner>()?.pid;
         if pid == 0 || pid != session.desktop_pid {

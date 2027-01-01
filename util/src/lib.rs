@@ -47,6 +47,8 @@ struct Manifest {
     #[serde(default)]
     administrator: bool,
     #[serde(default)]
+    install_services: bool,
+    #[serde(default)]
     dependencies: Vec<String>,
     #[serde(default)]
     privileges: Vec<String>,
@@ -60,7 +62,7 @@ struct Manifest {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Parameter {
+pub enum Parameter {
     Text(String),
     Number(u32),
     Flag(bool),
@@ -105,6 +107,24 @@ fn set(key: &mut Key, name: impl Into<String>, data: value::Value) {
     key.values.insert(name.into(), Value { value: Some(data) });
 }
 
+pub fn set_values(
+    key: &mut Key,
+    values: BTreeMap<String, Parameter>,
+) -> Result<(), Box<dyn Error>> {
+    for (name, parameter) in values {
+        if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\\', '\0']) {
+            return Err("invalid registry value name".into());
+        }
+        let data = match parameter {
+            Parameter::Text(s) => Str(s),
+            Parameter::Number(n) => U32(n),
+            Parameter::Flag(b) => Bool(b),
+        };
+        set(key, name, data);
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
     if text.len() > MAX_MANIFEST {
         return Err("service manifest too large".into());
@@ -136,11 +156,17 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
     if manifest.administrator {
         set(&mut key, "Administrator", Bool(true));
     }
+    if manifest.install_services {
+        set(&mut key, "InstallServices", Bool(true));
+    }
     let mut privileges = Privileges::empty();
     for privilege in manifest.privileges {
         privileges |= match privilege.as_str() {
             "launch" => Privileges::LAUNCH,
             "delegate" => Privileges::DELEGATE,
+            "driver-install" => Privileges::DRIVER_INSTALL,
+            "registry-write-settings" => Privileges::REGISTRY_WRITE_SETTINGS,
+            "registry-write-system" => Privileges::REGISTRY_WRITE_SYSTEM,
             _ => return Err(format!("unknown service privilege {privilege}").into()),
         };
     }
@@ -189,17 +215,11 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
         let devices = key.sub_keys.entry("Devices".into()).or_default();
         set(devices, interface, U64(rights.bits()));
     }
-    for (name, parameter) in manifest.parameters {
-        if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\\', '\0']) {
-            return Err("invalid parameter name".into());
-        }
-        let data = match parameter {
-            Parameter::Text(s) => Str(s),
-            Parameter::Number(n) => U32(n),
-            Parameter::Flag(b) => Bool(b),
-        };
-        let parameters = key.sub_keys.entry("Parameters".into()).or_default();
-        set(parameters, name, data);
+    if !manifest.parameters.is_empty() {
+        set_values(
+            key.sub_keys.entry("Parameters".into()).or_default(),
+            manifest.parameters,
+        )?;
     }
     let entries = 1
         + key.values.len()
@@ -214,7 +234,10 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
     Ok((manifest.name, key))
 }
 
-pub fn validate_services(services: &Key) -> Result<Vec<&str>, Box<dyn Error>> {
+pub fn validate_services(
+    services: &Key,
+    require_dependencies: bool,
+) -> Result<Vec<&str>, Box<dyn Error>> {
     let mut names = BTreeSet::new();
     let mut images = BTreeSet::new();
     let mut directories = BTreeSet::new();
@@ -251,13 +274,18 @@ pub fn validate_services(services: &Key) -> Result<Vec<&str>, Box<dyn Error>> {
                 let Some(Str(dependency)) = &value.value else {
                     return Err("invalid service dependency".into());
                 };
-                let target = services
-                    .sub_keys
-                    .get(dependency)
-                    .filter(|k| k.string("Type") == Some("Service"))
-                    .ok_or_else(|| format!("{name} requires unknown service {dependency}"))?;
-                if start != 4 && target.number("Start") == Some(4) {
-                    return Err(format!("{name} requires disabled service {dependency}").into());
+                if !valid_name(dependency) {
+                    return Err(format!("invalid dependency for {name}").into());
+                }
+                if require_dependencies {
+                    let target = services
+                        .sub_keys
+                        .get(dependency)
+                        .filter(|k| k.string("Type") == Some("Service"))
+                        .ok_or_else(|| format!("{name} requires unknown service {dependency}"))?;
+                    if start != 4 && target.number("Start") == Some(4) {
+                        return Err(format!("{name} requires disabled service {dependency}").into());
+                    }
                 }
                 if !dependencies.insert(dependency.as_str()) {
                     return Err(format!("duplicate dependency {dependency} for {name}").into());

@@ -98,6 +98,14 @@ impl Screen {
                 .all(|output| !matches!(output.phase, Phase::Pending))
     }
 
+    pub fn showing(&self, id: u64) -> bool {
+        self.session == Some(id)
+            && self.desktop != 0
+            && self.visible()
+            && self.input.is_some()
+            && self.outputs.values().all(|output| output.fullscreen == 0)
+    }
+
     pub fn visible(&self) -> bool {
         self.enumerated
             && !self.outputs.is_empty()

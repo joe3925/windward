@@ -4,18 +4,15 @@ extern crate alloc;
 mod screen;
 mod setup;
 
-use alloc::format;
 use alloc::sync::Arc;
-use alloc::vec;
 use core::time::Duration;
-use registry_format::{Key, Message, SERVICES_ROOT};
 use screen::Screen;
 use setup::Setup;
 use user_api::Error;
 use user_api::input::InputStream;
 use user_api::io::{BlockingQueue, IoDomain};
 use user_api::process::STARTUP_INITIAL;
-use user_api::system::{monotonic, registry_read_key};
+use user_api::system::monotonic;
 use user_api::thread;
 use user_api::user_types::device::input::{InputEvent, InputState, KEY, POINTER};
 use user_rt::{Dispatcher, Startup};
@@ -41,11 +38,7 @@ fn run(startup: Startup<'_>) -> Result<()> {
     if startup.flags & STARTUP_INITIAL == 0 {
         return Err("installer requires initial process privileges".into());
     }
-    let path = format!("{SERVICES_ROOT}/desktopmgr/Parameters");
-    let mut bytes = vec![0; registry_read_key(&path, &mut [])?];
-    let size = registry_read_key(&path, &mut bytes)?;
-    let parameters = Key::decode(bytes.get(..size).ok_or(Error::InvalidData)?)?;
-    let cursor = Arc::new(CursorImage::load(parameters.string("Cursor"))?);
+    let cursor = Arc::new(CursorImage::load("Arrow")?);
     let domain = IoDomain::new(0)?;
     let mut dispatcher = Dispatcher::<Installer>::with_domain(&domain, 2)?;
     dispatcher.on_queue(SYSTEM, startup.system_queue, |_, _, queue| {

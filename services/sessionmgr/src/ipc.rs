@@ -1,19 +1,30 @@
 use crate::Manager;
-use crate::processes::{Command, DesktopState, Processes, Role, State, Ticket};
+use crate::approval::{Approval, Operation, Stage};
+use crate::image::{self, Launch};
+use crate::processes::{Command, DesktopState, Owner, Processes, Role, State, Ticket};
 use alloc::format;
 use alloc::string::String;
 use core::str::from_utf8;
 use user_api::Handle;
 use user_api::message::Message;
+use user_api::object::ObjectRights;
 use user_api::process::ProcessExitStatus;
-use user_api::system::monotonic;
-use user_rt::Dispatcher;
+use user_api::security::{Privileges, create_context};
+use user_api::system::{monotonic, random};
+use user_api::user_types::object::QueueOwner;
+use user_rt::{Dispatcher, spawn_thread};
+use user_std::Error;
 use user_std::abi::{
-    INVALID_ARGUMENT, OK, SESSION_ACCESS_DENIED, SESSION_BUSY, SESSION_CLOSING, SESSION_INFO,
-    SESSION_LAUNCH, SESSION_MEMBER, SESSION_NOT_FOUND, SESSION_UNAVAILABLE, SESSION_WAIT,
+    INVALID_ARGUMENT, OK, SERVICE_ADMIN_REQUIRED, SERVICE_INSTALL, SERVICE_INSTALL_FAILED,
+    SESSION_ACCESS_DENIED, SESSION_BUSY, SESSION_CLOSING, SESSION_INFO, SESSION_INSTALL_DRIVER,
+    SESSION_LAUNCH, SESSION_LAUNCH_ELEVATED, SESSION_MEMBER, SESSION_NOT_FOUND,
+    SESSION_UNAVAILABLE, SESSION_WAIT,
 };
 use user_std::ipc::{Packet, words};
 use user_std::log;
+use user_std::object::Endpoint;
+use user_std::service;
+use windward_protocol::session::APPROVAL_REQUEST;
 
 pub fn path(bytes: &[u8], base: Option<&str>) -> Option<String> {
     if bytes.is_empty() || bytes.len() > 4096 || bytes.contains(&0) {
@@ -55,7 +66,29 @@ pub fn deliver(queue: &Handle, status: ProcessExitStatus) -> bool {
     respond(queue, SESSION_WAIT, [OK, result])
 }
 
-impl Processes {
+pub struct Request {
+    pub sender: u64,
+    pub session: u64,
+    pub reply: Handle,
+    pub kind: u32,
+}
+
+pub fn install(reply: Handle, kind: u32, operation: impl FnOnce() -> u64 + Send + 'static) {
+    let Ok(output) = reply.duplicate(ObjectRights::SUBMIT) else {
+        respond(&reply, kind, [SESSION_UNAVAILABLE]);
+        return;
+    };
+    if spawn_thread(move || {
+        respond(&output, kind, [operation()]);
+        Ok(())
+    })
+    .is_err()
+    {
+        respond(&reply, kind, [SESSION_UNAVAILABLE]);
+    }
+}
+
+impl Manager {
     pub fn request(
         &mut self,
         dispatcher: &mut Dispatcher<Manager>,
@@ -74,28 +107,32 @@ impl Processes {
         let reject = |error| {
             respond(&reply, kind, [error]);
         };
+        let processes = &mut self.processes;
         if launch_session.is_none() && kind == SESSION_MEMBER {
-            if self.desktop_pid == 0 || sender != self.desktop_pid {
+            if processes.desktop_pid == 0 || sender != processes.desktop_pid {
                 return reject(SESSION_ACCESS_DENIED);
             }
             let Some([id, pid]) = words(&data) else {
                 return reject(INVALID_ARGUMENT);
             };
-            let member = self.membership.get(&pid) == Some(&id)
-                && self
-                    .sessions
-                    .get(&id)
-                    .is_some_and(|s| s.state != State::Closing && s.desktop.is_some());
+            let member = processes.sessions.get(&id).is_some_and(|s| {
+                s.state != State::Closing
+                    && s.desktop.is_some()
+                    && match &s.owner {
+                        Owner::User(_) => processes.membership.get(&pid) == Some(&id),
+                        Owner::Approval(provider) => *provider == pid,
+                    }
+            });
             respond(&reply, kind, [OK, u64::from(member)]);
             return;
         }
-        let Some(&id) = self.membership.get(&sender) else {
+        let Some(&id) = processes.membership.get(&sender) else {
             return reject(SESSION_ACCESS_DENIED);
         };
         if launch_session.is_some_and(|scope| scope != id) {
             return reject(SESSION_ACCESS_DENIED);
         }
-        let session = &self.sessions[&id];
+        let session = &processes.sessions[&id];
         match (launch_session, kind) {
             (None, SESSION_INFO) if data.is_empty() => {
                 let desktop = if session
@@ -103,7 +140,7 @@ impl Processes {
                     .as_ref()
                     .is_some_and(|d| d.state == DesktopState::Ready)
                 {
-                    self.desktop_pid
+                    processes.desktop_pid
                 } else {
                     0
                 };
@@ -121,7 +158,7 @@ impl Processes {
                     deliver(&reply, status);
                     return;
                 }
-                let Some(ticket) = self.tickets.get_mut(&launch) else {
+                let Some(ticket) = processes.tickets.get_mut(&launch) else {
                     return reject(SESSION_NOT_FOUND);
                 };
                 if ticket.owner != sender {
@@ -131,17 +168,62 @@ impl Processes {
                     respond(&previous, SESSION_WAIT, [SESSION_BUSY]);
                 }
             }
-            (Some(_), SESSION_LAUNCH) => {
+            (
+                Some(_),
+                SESSION_LAUNCH | SESSION_LAUNCH_ELEVATED | SESSION_INSTALL_DRIVER | SERVICE_INSTALL,
+            ) => {
                 if session.state == State::Closing {
                     return reject(SESSION_CLOSING);
                 }
-                if session.state != State::Active {
+                if self.controller.shutdown
+                    || self.controller.active != Some(id)
+                    || session.state != State::Active
+                {
                     return reject(SESSION_ACCESS_DENIED);
                 }
-                if self.membership.len() >= self.limit {
+                let driver = kind == SESSION_INSTALL_DRIVER;
+                if (driver || kind == SERVICE_INSTALL)
+                    && !matches!(
+                        session.processes[&sender].role,
+                        Role::Application { elevated: true, .. }
+                    )
+                {
+                    return reject(if driver {
+                        SESSION_ACCESS_DENIED
+                    } else {
+                        SERVICE_ADMIN_REQUIRED
+                    });
+                }
+                if kind == SERVICE_INSTALL {
+                    if !matches!(reply.query(), Ok(QueueOwner { pid }) if pid == sender) {
+                        return reject(SESSION_ACCESS_DENIED);
+                    }
+                    let Some((manifest, executable)) =
+                        from_utf8(&data).ok().and_then(|s| s.split_once('\0'))
+                    else {
+                        return reject(INVALID_ARGUMENT);
+                    };
+                    let (Some(manifest), Some(executable)) = (
+                        path(manifest.as_bytes(), None),
+                        path(executable.as_bytes(), None),
+                    ) else {
+                        return reject(INVALID_ARGUMENT);
+                    };
+                    install(reply, kind, move || {
+                        match service::install(&manifest, &executable) {
+                            Ok(()) => OK,
+                            Err(Error::ServiceAdminRequired) => SERVICE_ADMIN_REQUIRED,
+                            Err(Error::InvalidArgument) => INVALID_ARGUMENT,
+                            Err(_) => SERVICE_INSTALL_FAILED,
+                        }
+                    });
+                    return;
+                }
+                if !driver && processes.membership.len() >= processes.limit {
                     return reject(SESSION_BUSY);
                 }
-                let Some((header, mut rest)) = data.split_first_chunk::<16>() else {
+                let Some((header, mut rest)) = data.split_at_checked(if driver { 8 } else { 16 })
+                else {
                     return reject(INVALID_ARGUMENT);
                 };
                 let mut fields = [&[][..]; 4];
@@ -154,54 +236,160 @@ impl Processes {
                     *dest = field;
                     rest = tail;
                 }
-                let [image, directory, arguments, environment] = fields;
-                let Some(directory) = path(directory, None) else {
-                    return reject(INVALID_ARGUMENT);
-                };
-                let Some(image) = path(image, Some(&directory)) else {
-                    return reject(INVALID_ARGUMENT);
-                };
-                let relative = image[3..].to_ascii_lowercase();
-                if !rest.is_empty() || !relative.ends_with(".exe") {
+                if !rest.is_empty() {
                     return reject(INVALID_ARGUMENT);
                 }
-                if relative.starts_with("system\\services\\") || relative == "system\\init.exe" {
-                    return reject(SESSION_ACCESS_DENIED);
-                }
-                let Some(launch) = self.last_launch.checked_add(1) else {
-                    return reject(SESSION_UNAVAILABLE);
+                let [image, detail, arguments, environment] = fields;
+                let Some(detail) = path(detail, None) else {
+                    return reject(INVALID_ARGUMENT);
                 };
-                let command = Command {
-                    image: &image,
-                    directory: &directory,
-                    arguments,
-                    environment,
+                let Some(image) = path(image, (!driver).then_some(detail.as_str())) else {
+                    return reject(INVALID_ARGUMENT);
                 };
-                let pid = match self.spawn(dispatcher, id, Role::Application(launch), command) {
-                    Ok(pid) => pid,
-                    Err(error) => {
-                        log!("sessionmgr: application launch failed ({error})");
+                if kind != SESSION_LAUNCH {
+                    if self.controller.approval.is_some() {
+                        return reject(SESSION_BUSY);
+                    }
+                    if !matches!(reply.query(), Ok(QueueOwner { pid }) if pid == sender) {
+                        return reject(SESSION_ACCESS_DENIED);
+                    }
+                    let Owner::User(user) = &session.owner else {
+                        return reject(SESSION_ACCESS_DENIED);
+                    };
+                    let Ok(provider) = Endpoint::Authenticate.open(0) else {
+                        return reject(SESSION_UNAVAILABLE);
+                    };
+                    let Ok(QueueOwner { pid: provider_pid }) = provider.query() else {
+                        return reject(SESSION_UNAVAILABLE);
+                    };
+                    let mut nonce = [0; 8];
+                    if random(&mut nonce).is_err() {
                         return reject(SESSION_UNAVAILABLE);
                     }
+                    let token = u64::from_le_bytes(nonce);
+                    let operation = if driver {
+                        Operation::InstallDriver { manifest: detail }
+                    } else {
+                        Operation::Elevate {
+                            directory: detail,
+                            arguments: arguments.to_vec(),
+                            environment: environment.to_vec(),
+                        }
+                    };
+                    let header = [token, operation.code(), id, sender].map(u64::to_le_bytes);
+                    let mut data = header.as_flattened().to_vec();
+                    data.extend_from_slice(user.as_bytes());
+                    if Message::new(APPROVAL_REQUEST, &data, &[])
+                        .and_then(|m| m.try_send(&provider))
+                        .is_err()
+                    {
+                        return reject(SESSION_UNAVAILABLE);
+                    }
+                    self.controller.approval = Some(Approval {
+                        request: Request {
+                            sender,
+                            session: id,
+                            reply,
+                            kind,
+                        },
+                        provider,
+                        provider_pid,
+                        token,
+                        stage: Stage::Requested(image),
+                        desktop: None,
+                        fullscreen: Default::default(),
+                        operation,
+                    });
+                    return;
+                }
+                let request = Request {
+                    sender,
+                    session: id,
+                    reply,
+                    kind,
                 };
-                self.last_launch = launch;
-                self.tickets.insert(
-                    launch,
-                    Ticket {
-                        owner: sender,
-                        waiter: None,
+                let image = match image::resolve(image, Launch::Normal) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        let status = if matches!(
+                            error.downcast_ref::<Error>(),
+                            Some(Error::SessionAccessDenied)
+                        ) {
+                            SESSION_ACCESS_DENIED
+                        } else {
+                            INVALID_ARGUMENT
+                        };
+                        respond(&request.reply, kind, [status]);
+                        return;
+                    }
+                };
+                let Ok(context) = create_context(image.path(), Privileges::empty(), &[], &[])
+                else {
+                    respond(&request.reply, kind, [SESSION_UNAVAILABLE]);
+                    return;
+                };
+                processes.launch(
+                    dispatcher,
+                    request,
+                    context,
+                    Command {
+                        directory: &detail,
+                        arguments,
+                        environment,
                     },
                 );
-                if !respond(&reply, kind, [OK, launch, pid]) {
-                    self.tickets.remove(&launch);
-                    if let Some(session) = self.sessions.get_mut(&id)
-                        && let Some(child) = session.processes.get_mut(&pid)
-                    {
-                        child.stop(monotonic().unwrap_or_default());
-                    }
-                }
             }
             _ => reject(INVALID_ARGUMENT),
+        }
+    }
+}
+
+impl Processes {
+    pub fn launch(
+        &mut self,
+        dispatcher: &mut Dispatcher<Manager>,
+        request: Request,
+        context: Handle,
+        command: Command<'_>,
+    ) {
+        let Request {
+            sender,
+            session: id,
+            reply,
+            kind,
+        } = request;
+        let reject = |status| {
+            respond(&reply, kind, [status]);
+        };
+        let Some(launch) = self.last_launch.checked_add(1) else {
+            return reject(SESSION_UNAVAILABLE);
+        };
+        let role = Role::Application {
+            launch,
+            elevated: kind == SESSION_LAUNCH_ELEVATED,
+        };
+        let pid = match self.spawn(dispatcher, id, role, context, command) {
+            Ok(pid) => pid,
+            Err(error) => {
+                log!("sessionmgr: application launch failed ({error})");
+                return reject(SESSION_UNAVAILABLE);
+            }
+        };
+        self.last_launch = launch;
+        self.tickets.insert(
+            launch,
+            Ticket {
+                owner: sender,
+                waiter: None,
+            },
+        );
+        if !respond(&reply, kind, [OK, launch, pid]) {
+            self.tickets.remove(&launch);
+            if let Some(session) = self.sessions.get_mut(&id)
+                && let Some(child) = session.processes.get_mut(&pid)
+            {
+                child.stop(monotonic().unwrap_or_default());
+            }
         }
     }
 }

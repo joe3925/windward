@@ -17,8 +17,12 @@ use user_api::object::{ObjectRights, Principal};
 use user_api::process::{self, Child, ExitReason, Launch, STARTUP_INITIAL};
 use user_api::security::{Privileges, create_context};
 use user_api::system::monotonic;
+use user_api::user_types::object::QueueOwner;
 use user_rt::{Dispatcher, Startup};
-use user_std::abi::{OK, SERVICE_ADMIN_REQUIRED, SERVICE_INSTALL_FAILED};
+use user_std::abi::{
+    INVALID_ARGUMENT, NO_MEMORY, OK, SERVICE_ADMIN_REQUIRED, SERVICE_DEPENDENCY_FAILED,
+    SERVICE_DISABLED, SERVICE_INSTALL_FAILED, SERVICE_NOT_FOUND, SERVICE_START_FAILED,
+};
 use user_std::ipc::Packet;
 use user_std::log;
 use user_std::object::{Directory, Endpoint};
@@ -60,6 +64,7 @@ struct Service {
     active: Option<Process>,
     launch_at: Option<Duration>,
     failures: u32,
+    waiters: Vec<Handle>,
 }
 
 impl Service {
@@ -113,6 +118,7 @@ fn request_start(services: &mut [Service], index: usize, now: Duration) {
     let (previous, rest) = services.split_at_mut(index);
     let service = &mut rest[0];
     if service.unit.start == Start::Disabled
+        || service.unit.missing_dependencies
         || service.active.is_some()
         || service.launch_at.is_some()
     {
@@ -121,6 +127,33 @@ fn request_start(services: &mut [Service], index: usize, now: Duration) {
     service.launch_at = Some(now);
     for &dependency in &service.unit.dependencies {
         request_start(previous, dependency, now);
+    }
+}
+
+fn finish_start(services: &mut [Service], index: usize, status: u64) {
+    let mut failed = [false; MAX_SERVICES];
+    for (i, service) in services.iter_mut().enumerate().skip(index) {
+        if i != index
+            && (service.launch_at.is_none()
+                || !service.unit.dependencies.iter().any(|&d| failed[d]))
+        {
+            continue;
+        }
+        let bytes = if i == index {
+            status
+        } else {
+            SERVICE_DEPENDENCY_FAILED
+        }
+        .to_le_bytes();
+        if let Ok(message) = Message::new(START, &bytes, &[]) {
+            for reply in service.waiters.drain(..) {
+                let _ = message.try_send(&reply);
+            }
+        }
+        if status == OK {
+            break;
+        }
+        failed[i] = true;
     }
 }
 
@@ -138,6 +171,13 @@ impl Manager {
     fn maintain(&mut self, dispatcher: &mut Dispatcher<Self>) -> Result<Option<Duration>> {
         let now = monotonic()?;
         if self.shutdown {
+            for service in &mut self.services {
+                service.launch_at = None;
+                for reply in service.waiters.drain(..) {
+                    let _ = Message::new(START, &SERVICE_START_FAILED.to_le_bytes(), &[])?
+                        .try_send(&reply);
+                }
+            }
             let Some(service) = self.services.iter_mut().rev().find(|s| s.active.is_some()) else {
                 log!("init: services stopped");
                 dispatcher.stop();
@@ -157,6 +197,18 @@ impl Manager {
             let (previous, rest) = self.services.split_at_mut(index);
             let service = &mut rest[0];
             let name = &service.unit.name;
+            if service.launch_at.is_some()
+                && (service.unit.missing_dependencies
+                    || service
+                        .unit
+                        .dependencies
+                        .iter()
+                        .any(|&i| previous[i].active.is_none() && previous[i].launch_at.is_none()))
+            {
+                service.launch_at = None;
+                finish_start(&mut self.services, index, SERVICE_DEPENDENCY_FAILED);
+                continue;
+            }
             if !self.shutdown
                 && !starting
                 && let Some(at) = service.launch_at
@@ -180,7 +232,7 @@ impl Manager {
                 {
                     Ok(child) => {
                         if let Err(error) = dispatcher.on_process(
-                            EXIT_BASE + index as u64,
+                            EXIT_BASE + child.id(),
                             child.handle(),
                             Self::exited,
                         ) {
@@ -202,6 +254,7 @@ impl Manager {
                         if let Some(at) = service.launch_at {
                             wake_at(at);
                         }
+                        finish_start(&mut self.services, index, SERVICE_START_FAILED);
                         continue;
                     }
                 }
@@ -245,7 +298,12 @@ impl Manager {
 
     fn exited(&mut self, _: &mut Dispatcher<Self>, event: Completion) -> Result<()> {
         let now = monotonic()?;
-        let index = (event.token - EXIT_BASE) as usize;
+        let pid = event.token - EXIT_BASE;
+        let index = self
+            .services
+            .iter()
+            .position(|s| s.active.as_ref().is_some_and(|p| p.child.id() == pid))
+            .ok_or("untracked service exit")?;
         let service = &mut self.services[index];
         let process = service.active.take().ok_or("untracked service exit")?;
         let status = process::exit_status(&event)?;
@@ -270,6 +328,7 @@ impl Manager {
                 }
                 _ => service.schedule(now, true),
             }
+            finish_start(&mut self.services, index, SERVICE_START_FAILED);
         }
         Ok(())
     }
@@ -280,15 +339,17 @@ fn run(startup: Startup<'_>) -> Result<()> {
         return Err("init requires initial process privileges".into());
     }
     let definitions = registry()?;
-    let order = validate_services(&definitions)?;
+    let order = validate_services(&definitions, false)?;
     let root = Directory::Root.open(0, PUBLISH)?;
     let directory = root.create_directory(&Directory::Services.name()?)?;
     directory.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
     let init = directory.create_directory(&Directory::Init.name()?)?;
     init.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
     let group = create_context("init.exe", Privileges::empty(), &[], &[])?;
-    let information = Endpoint::InitInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
-    let control = Endpoint::InitControl.publish(0, Principal::Group(&group), QueueConfig::new(128, 65536))?;
+    let information =
+        Endpoint::InitInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let control =
+        Endpoint::InitControl.publish(0, Principal::Group(&group), QueueConfig::new(128, 65536))?;
     let domain = IoDomain::new(0)?;
     let mut manager = Manager {
         services: Vec::with_capacity(MAX_SERVICES),
@@ -299,14 +360,15 @@ fn run(startup: Startup<'_>) -> Result<()> {
         supervisor: process::id()?.to_le_bytes(),
         io: BlockingQueue::new(&domain)?,
     };
-    for name in order {
+    for &name in &order {
         manager.register(name, &definitions.sub_keys[name], None)?;
     }
+    manager.resolve_services(&definitions, &order, None);
     let mut dispatcher =
         Dispatcher::<Manager>::with_domain(&domain, MAX_SERVICES + EXIT_BASE as usize)?;
     dispatcher.on_message(CONTROL, control, |manager, _, packet| {
         let authorized = manager.services.iter().any(|s| {
-            s.unit.administrator
+            (s.unit.administrator || (packet.kind == INSTALL && s.unit.install_services))
                 && s.active.as_ref().is_some_and(|process| {
                     process.child.id() == packet.sender
                         && match process.phase {
@@ -350,7 +412,10 @@ fn run(startup: Startup<'_>) -> Result<()> {
                 RESTART if manager.services[index].active.is_none() => {
                     request_start(&mut manager.services, index, now)
                 }
-                STOP | RESTART => manager.services[index].stop(now, packet.kind == RESTART),
+                STOP | RESTART => {
+                    manager.services[index].stop(now, packet.kind == RESTART);
+                    finish_start(&mut manager.services, index, SERVICE_START_FAILED);
+                }
                 _ => {}
             }
         }
@@ -370,29 +435,67 @@ fn run(startup: Startup<'_>) -> Result<()> {
             attachment: Some(inbox),
         } = packet
             && data.is_empty()
-            && let Some(service) = manager
+            && let Some(index) = manager
                 .services
-                .iter_mut()
-                .find(|s| s.active.as_ref().is_some_and(|p| p.child.id() == sender))
+                .iter()
+                .position(|s| s.active.as_ref().is_some_and(|p| p.child.id() == sender))
+            && let service = &mut manager.services[index]
             && let Some(process) = &mut service.active
             && matches!(process.phase, Phase::Starting(at) if at > now)
         {
             process.phase = Phase::Ready(inbox);
             service.failures = 0;
             log!("init: {} ready", service.unit.name);
+            finish_start(&mut manager.services, index, OK);
         }
         Ok(())
     })?;
-    dispatcher.on_queue(INFORMATION, information, |manager, _, information| {
-        if information
-            .peek()?
-            .is_some_and(|d| d.kind == STATUS && d.flags == 0 && d.count == 1 && d.length == 0)
-        {
-            if let Some(Packet {
-                attachment: Some(reply),
-                ..
-            }) = Packet::receive(information)?
-            {
+    dispatcher.on_message(INFORMATION, information, |manager, _, packet| {
+        let Some(reply) = packet.attachment else {
+            return Ok(());
+        };
+        if !matches!(reply.query(), Ok(QueueOwner { pid }) if pid == packet.sender) {
+            return Ok(());
+        }
+        match packet.kind {
+            START => {
+                let status = if manager.shutdown {
+                    SERVICE_START_FAILED
+                } else if let Ok(name) = from_utf8(&packet.data)
+                    && (1..=64).contains(&name.len())
+                    && !name.contains('\0')
+                {
+                    if let Some(index) = manager
+                        .services
+                        .iter()
+                        .position(|s| s.unit.name.eq_ignore_ascii_case(name))
+                    {
+                        let service = &mut manager.services[index];
+                        match service.active.as_ref().map(|p| &p.phase) {
+                            _ if service.unit.start == Start::Disabled => SERVICE_DISABLED,
+                            _ if service.unit.missing_dependencies => SERVICE_DEPENDENCY_FAILED,
+                            Some(Phase::Ready(_)) => OK,
+                            Some(Phase::Stopping { .. }) => SERVICE_START_FAILED,
+                            _ if service.waiters.len() >= 128
+                                || service.waiters.try_reserve(1).is_err() =>
+                            {
+                                NO_MEMORY
+                            }
+                            _ => {
+                                service.waiters.push(reply);
+                                request_start(&mut manager.services, index, monotonic()?);
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        SERVICE_NOT_FOUND
+                    }
+                } else {
+                    INVALID_ARGUMENT
+                };
+                let _ = Message::new(START, &status.to_le_bytes(), &[])?.try_send(&reply);
+            }
+            STATUS if packet.data.is_empty() => {
                 let mut status = String::new();
                 for service in &manager.services {
                     let (state, pid) = match &service.active {
@@ -410,10 +513,9 @@ fn run(startup: Startup<'_>) -> Result<()> {
                     };
                     writeln!(status, "{} {state} {pid}", service.unit.name)?;
                 }
-                let _ = Message::new(STATUS, status.as_bytes(), &[])?.send(&reply);
+                let _ = Message::new(STATUS, status.as_bytes(), &[])?.try_send(&reply);
             }
-        } else {
-            information.discard()?;
+            _ => {}
         }
         Ok(())
     })?;

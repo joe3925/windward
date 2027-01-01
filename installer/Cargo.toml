@@ -12,7 +12,6 @@ test = false
 bench = false
 
 [dependencies]
-registry_format.workspace = true
 embedded-graphics = "0.8.2"
 crc32fast = { version = "1", default-features = false }
 fatfs = { package = "starry-fatfs", version = "0.4.1-preview.2", default-features = false, features = ["alloc", "lfn", "unicode"] }

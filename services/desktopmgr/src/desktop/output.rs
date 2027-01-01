@@ -99,8 +99,14 @@ impl DesktopManager {
                     continue;
                 };
                 desktop.cursor = cursor;
-                desktop.seat.pointer = ((width / 2) as i32, (height / 2) as i32);
-                desktop.seat.pointer_max = ((width - 1) as i32, (height - 1) as i32);
+                let max = ((width - 1) as i32, (height - 1) as i32);
+                desktop.seat.pointer = if desktop.seat.pointer_max == (0, 0) {
+                    ((width / 2) as i32, (height / 2) as i32)
+                } else {
+                    let (x, y) = desktop.seat.pointer;
+                    (x.min(max.0), y.min(max.1))
+                };
+                desktop.seat.pointer_max = max;
                 desktop.seat.fullscreen = binding.fullscreen;
                 desktop.seat.active = true;
                 desktop.focus(None);
@@ -224,7 +230,11 @@ impl DesktopManager {
                     let Some(desktop) = desks.desktop_mut(output.session) else {
                         continue;
                     };
-                    let cursor = desktop.take_cursor(view, &mut output.drawn);
+                    let mut cursor = desktop.take_cursor(view, &mut output.drawn);
+                    if let Some(cursor) = &mut cursor {
+                        cursor.image = self.cursor_image.clone();
+                        cursor.rect = desktop.cursor_bounds(cursor);
+                    }
                     windows.extend(desktop.windows.iter().filter_map(|window| {
                         Some((window.bounds, window.bitmap.as_ref()?.clone()))
                     }));

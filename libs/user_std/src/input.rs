@@ -4,11 +4,15 @@ use crate::service;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::str::from_utf8;
+use registry_format::{Key, Message};
 use user_api::Error;
 use user_api::input::InputStream;
 use user_api::io::BlockingQueue;
 use user_api::message::{MessageQueue, NO_OVERFLOW, QueueConfig};
+use user_api::system::registry_read_key;
 use user_api::user_types::device::input::InputState;
+
+pub const CURSORS: &str = "SETTINGS/Appearance/Cursors";
 
 pub struct CursorImage {
     pub width: u32,
@@ -17,10 +21,14 @@ pub struct CursorImage {
 }
 
 impl CursorImage {
-    pub fn load(path: Option<&str>) -> service::Result<Self> {
-        let path = path
+    pub fn load(name: &str) -> service::Result<Self> {
+        let mut bytes = vec![0; registry_read_key(CURSORS, &mut [])?];
+        let size = registry_read_key(CURSORS, &mut bytes)?;
+        let key = Key::decode(bytes.get(..size).ok_or(Error::InvalidData)?)?;
+        let path = key
+            .string(name)
             .filter(|path| !path.is_empty())
-            .ok_or("Missing desktopmgr Cursor registry value")?;
+            .ok_or("Missing cursor registry value")?;
         let (mut file, size) = File::open_with_size(path, OpenFlags::ReadOnly | OpenFlags::Open)?;
         if !(1..=64 * 66).contains(&size) {
             return Err("Invalid cursor file size".into());

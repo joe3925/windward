@@ -1,5 +1,11 @@
 apps = []
 
+[[registry]]
+path = 'SETTINGS\Appearance\Cursors'
+
+[registry.values]
+Arrow = 'C:\system\assets\arrow.cursor'
+
 [[services]]
 manifest = "services/display/display.toml"
 package = "display"

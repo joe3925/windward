@@ -1,6 +1,7 @@
 use crate::{Mode, Service, apply_services, image};
 use object::Architecture;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::env::{consts::ARCH, var_os};
 use std::error::Error;
 use std::ffi::OsString;
@@ -9,16 +10,25 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir_in;
 use toml::from_str;
-use windward_util::image_name;
+use windward_util::{Parameter, image_name};
 
 const USAGE: &str = "cargo xtask installer [--arch x86_64|aarch64] [--manifest FILE] [--output FILE.img|FILE.vhdx] [--debug] [--offline]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Installation {
+    #[serde(default)]
+    registry: Vec<RegistryEntry>,
     services: Vec<ServiceSource>,
     apps: Vec<PathBuf>,
     boot_drivers: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegistryEntry {
+    pub path: String,
+    pub values: BTreeMap<String, Parameter>,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +196,7 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     }
     create_dir_all(system.join("lib"))?;
     copy(bin.join("user_std.dll"), system.join("lib/user_std.dll"))?;
-    apply_services(stage, services, Mode::Seed(machine))?;
+    apply_services(stage, services, Mode::Seed(machine), installation.registry)?;
     image::write(stage, &output, &apps)?;
     println!("Created Windward {arch} installer at {}", output.display());
     Ok(())
