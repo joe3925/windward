@@ -91,13 +91,22 @@ fn run(startup: Startup<'_>) -> Result<()> {
                             && installer.state.pressed[key / 64] & (1 << (key % 64)) == 0;
                         let click = installer.state.buttons & 1 == 0 && event.data[4] & 1 != 0;
                         installer.state.apply(event);
-                        if pressed || event.kind == POINTER {
-                            setup.input(event, click);
+                        if event.kind == POINTER {
+                            setup.screen.mouse_events += 1;
+                            setup.pointer(event.data[0] as i32 as i64, event.data[1] as i32 as i64, click);
+                        } else if pressed {
+                            setup.key(event.data[0], installer.state.pressed[3] & (0x22u64 << 32) != 0);
                         }
                     }
                 }
                 Err(Error::Overflow) => {
-                    installer.state = input.resync(&mut installer.io)?;
+                    let snapshot = input.resync(&mut installer.io)?;
+                    setup.pointer(
+                        snapshot.total_x.wrapping_sub(installer.state.total_x),
+                        snapshot.total_y.wrapping_sub(installer.state.total_y),
+                        false,
+                    );
+                    installer.state = snapshot;
                 }
                 Err(Error::Closed) => {
                     dispatcher.cancel(INPUT)?;
@@ -110,8 +119,11 @@ fn run(startup: Startup<'_>) -> Result<()> {
             }
             installer.ready = !input.arm();
         }
-        setup.screen.tick(monotonic()?, true);
-        let next = setup.screen.next_frame;
+        let now = monotonic()?;
+        if setup.installing.is_some() && now >= setup.screen.next_frame {
+            setup.draw();
+        }
+        let next = setup.screen.tick(now, setup.installing.is_some());
         Ok(Some(if installer.input.is_none() {
             installer.retry.min(next)
         } else if installer.ready {

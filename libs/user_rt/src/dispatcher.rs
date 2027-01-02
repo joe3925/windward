@@ -2,11 +2,11 @@ use crate::exit_thread_code;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use core::time::Duration;
-use user_api::Handle;
-use user_api::io::{Completion, IoDomain};
+use user_api::io::{Completion, IoDomain, Operation};
 use user_api::message::MessageQueue;
 use user_api::system::monotonic;
 use user_api::thread;
+use user_api::{Error, Handle};
 use user_std::io::Events;
 use user_std::ipc::Packet;
 use user_std::log;
@@ -24,6 +24,7 @@ enum Registration<S> {
     Queue(MessageQueue, Box<QueueCallback<S>>),
     Source(Box<Callback<S, u64>>),
     Process(Box<Callback<S, Completion>>),
+    Io(Box<Callback<S, core::result::Result<Completion, Error>>>),
 }
 
 pub struct Dispatcher<S> {
@@ -138,6 +139,22 @@ impl<S: Send + 'static> Dispatcher<S> {
         Ok(())
     }
 
+    pub fn on_io(
+        &mut self,
+        key: u64,
+        domain: &IoDomain,
+        op: Operation<'_>,
+        callback: impl FnMut(&mut S, &mut Self, core::result::Result<Completion, Error>) -> Result<()>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        self.check_key(key)?;
+        self.events.submit(key, domain, op)?;
+        self.registrations
+            .insert(key, Registration::Io(Box::new(callback)));
+        Ok(())
+    }
+
     fn check_key(&self, key: u64) -> Result<()> {
         if key >= INBOX || self.active_queue == Some(key) || self.registrations.contains_key(&key) {
             return Err("duplicate or reserved dispatcher key".into());
@@ -220,11 +237,11 @@ impl<S: Send + 'static> Dispatcher<S> {
                 Some(at) => Some(at.saturating_sub(monotonic()?)),
                 None => None,
             };
-            let Some(completion) = self.events.completion(timeout)? else {
+            let Some((key, result)) = self.events.next_result(timeout)? else {
                 continue;
             };
-            let key = completion.token;
             if matches!(key, INBOX | SUPERVISOR) {
+                result?;
                 let service = self.service.as_mut().ok_or("missing service")?;
                 let event = if key == SUPERVISOR {
                     Some(ServiceEvent::Shutdown)
@@ -245,8 +262,10 @@ impl<S: Send + 'static> Dispatcher<S> {
                 .remove(&key)
                 .ok_or("unregistered completion")?
             {
-                Registration::Process(mut callback) => callback(state, self, completion)?,
+                Registration::Io(mut callback) => callback(state, self, result)?,
+                Registration::Process(mut callback) => callback(state, self, result?)?,
                 Registration::Source(mut callback) => {
+                    result?;
                     self.active_queue = Some(key);
                     callback(state, self, key)?;
                     if self.active_queue.take().is_some() && !self.stopped {
@@ -255,6 +274,7 @@ impl<S: Send + 'static> Dispatcher<S> {
                     }
                 }
                 Registration::Queue(mut queue, mut callback) => {
+                    result?;
                     self.active_queue = Some(key);
                     callback(state, self, &mut queue)?;
                     if self.active_queue.take().is_some() && !self.stopped {

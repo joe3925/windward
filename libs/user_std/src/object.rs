@@ -27,7 +27,6 @@ pub enum Directory {
     SessionManager = abi::DIRECTORY_SESSION_MANAGER,
     DesktopManager = abi::DIRECTORY_DESKTOP_MANAGER,
     Login = abi::DIRECTORY_LOGIN,
-    Private = abi::DIRECTORY_PRIVATE,
     Sessions = abi::DIRECTORY_SESSIONS,
     Session = abi::DIRECTORY_SESSION,
     Desktop = abi::DIRECTORY_DESKTOP,
@@ -43,7 +42,6 @@ impl Directory {
         Self::SessionManager,
         Self::DesktopManager,
         Self::Login,
-        Self::Private,
         Self::Sessions,
         Self::Session,
         Self::Desktop,
@@ -73,6 +71,7 @@ pub enum Endpoint {
     InitInformation = abi::QUEUE_INIT_INFORMATION,
     InitControl = abi::QUEUE_INIT_CONTROL,
     Authenticate = abi::QUEUE_AUTHENTICATE,
+    Accounts = abi::QUEUE_ACCOUNTS,
     SessionLaunch = abi::QUEUE_SESSION_LAUNCH,
     SessionInformation = abi::QUEUE_SESSION_INFORMATION,
     SessionControl = abi::QUEUE_SESSION_CONTROL,
@@ -100,39 +99,59 @@ impl Endpoint {
         open(self as u32, session, ObjectRights::SUBMIT)
     }
 
+    pub fn observe(self, session: u64) -> Result<Handle, Error> {
+        open(self as u32, session, ObjectRights::OBSERVE)
+    }
+
     pub fn owner(self, session: u64) -> Result<u64, Error> {
         let owner = self
-            .open(session)?
+            .observe(session)?
             .query::<QueueOwner>()
             .map_err(|_| Error::InvalidData)?;
         Ok(owner.pid)
     }
 
     #[cfg(feature = "alloc")]
-    pub fn publish_inbox(self, inbox: &MessageQueue) -> Result<(), Box<dyn core::error::Error>> {
-        let path = self.path(0)?;
-        let (parent, name) = path.rsplit_once('\\').ok_or(Error::InvalidData)?;
-        let directory = Handle::open(parent, ObjectTag::Directory, ObjectRights::CREATE_CHILD)?;
-        directory.publish(name, inbox.handle(), Principal::Everyone)?;
-        Ok(())
+    pub fn publish_inbox(
+        self,
+        inbox: &MessageQueue,
+        recipients: &[Principal<'_>],
+    ) -> Result<(), Box<dyn core::error::Error>> {
+        self.publish_queue(0, inbox.handle(), recipients, false)
     }
 
     #[cfg(feature = "alloc")]
     pub fn publish(
         self,
         session: u64,
-        recipient: Principal<'_>,
+        recipients: &[Principal<'_>],
         config: QueueConfig,
     ) -> Result<MessageQueue, Box<dyn core::error::Error>> {
+        let queue = MessageQueue::create(config)?;
+        let alias = !matches!(self, Self::SessionLaunch | Self::WindowManager);
+        self.publish_queue(session, queue.handle(), recipients, alias)?;
+        Ok(queue)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn publish_queue(
+        self,
+        session: u64,
+        queue: &Handle,
+        recipients: &[Principal<'_>],
+        alias: bool,
+    ) -> Result<(), Box<dyn core::error::Error>> {
         let path = self.path(session)?;
         let (parent, name) = path.rsplit_once('\\').ok_or(Error::InvalidData)?;
         let directory = Handle::open(parent, ObjectTag::Directory, ObjectRights::CREATE_CHILD)?;
-        let queue = MessageQueue::create(config)?;
-        if !matches!(self, Self::SessionLaunch | Self::WindowManager) {
-            process::objects()?.publish(name, queue.handle(), Principal::CurrentProcess)?;
+        for &recipient in recipients {
+            queue.set_access(recipient, ObjectRights::SUBMIT | ObjectRights::OBSERVE)?;
         }
-        directory.publish(name, queue.handle(), recipient)?;
-        Ok(queue)
+        if alias {
+            process::objects()?.publish(name, queue)?;
+        }
+        directory.publish(name, queue)?;
+        Ok(())
     }
 }
 

@@ -2,6 +2,7 @@ use crate::Manager;
 use crate::ipc::{deliver, respond};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 use user_api::Handle;
@@ -9,14 +10,19 @@ use user_api::io::{BlockingQueue, Operation};
 use user_api::message::{Message, QueueConfig};
 use user_api::object::{ObjectRights, Principal};
 use user_api::process::{self, Child, Launch, ProcessExitStatus};
+use user_api::security::{Privileges, create_context};
 use user_api::system::monotonic;
 use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_rt::Dispatcher;
+use user_std::abi::SESSION_UNAVAILABLE;
 use user_std::log;
 use user_std::object::{Directory, Endpoint};
 use user_std::process::open_process;
 use user_std::service::{Result, SHUTDOWN};
-use windward_protocol::session::{CLOSE_DESKTOP, CREATE_DESKTOP, MAX_DESKTOPS};
+use windward_protocol::session::{
+    ADMINISTRATORS, AccountIdentity, CLOSE_DESKTOP, CREATE_DESKTOP, MAX_DESKTOPS,
+};
+use windward_protocol::window::SET_MANAGER;
 
 pub const EXIT_BASE: u64 = 32;
 pub const LAUNCH: u64 = 1 << 63;
@@ -26,6 +32,8 @@ const GRACE: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
     Terminal,
+    WindowManager,
+    Candidate,
     Application { launch: u64, elevated: bool },
 }
 
@@ -38,12 +46,14 @@ pub enum State {
 }
 
 pub struct Member {
+    pub identity: Arc<AccountIdentity>,
     pub child: Child,
     pub context: Handle,
     pub role: Role,
     pub inbox: Option<Handle>,
+    pub window: u64,
     pub completed: VecDeque<(u64, ProcessExitStatus)>,
-    deadline: Option<Duration>,
+    pub deadline: Option<Duration>,
 }
 
 impl Member {
@@ -67,23 +77,36 @@ pub enum DesktopState {
     Closing,
 }
 
+pub struct Candidate {
+    pub pid: u64,
+    pub path: String,
+    pub reply: Option<Handle>,
+    pub expires: Duration,
+}
+
 pub struct Desktop {
+    pub candidate: Option<Candidate>,
+    pub restart_at: Duration,
+    pub manager_path: Option<String>,
+    pub policy_changed: bool,
     pub directory: Handle,
     pub state: DesktopState,
     pub retry_at: Duration,
 }
 
 pub enum Owner {
-    User(String),
+    User(u64),
     Approval(u64),
 }
 
 pub struct Session {
+    pub identity: Arc<AccountIdentity>,
     pub owner: Owner,
     pub state: State,
     pub directory: Handle,
     pub desktop: Option<Desktop>,
     pub processes: BTreeMap<u64, Member>,
+    pub logout_at: Option<Duration>,
     withdraw_until: Option<Duration>,
 }
 
@@ -114,12 +137,60 @@ pub struct Processes {
 }
 
 pub struct Command<'a> {
+    pub elevated: Option<AccountIdentity>,
     pub directory: &'a str,
     pub arguments: &'a [u8],
     pub environment: &'a [u8],
 }
 
 impl Processes {
+    pub fn start_manager(
+        &mut self,
+        dispatcher: &mut Dispatcher<Manager>,
+        id: u64,
+        path: String,
+        reply: Option<Handle>,
+        now: Duration,
+    ) -> Result<()> {
+        let launch = (|| {
+            let context = create_context(&path, Privileges::empty(), &[])?;
+            let directory = self.working_directory.clone();
+            self.spawn(
+                dispatcher,
+                id,
+                Role::Candidate,
+                context,
+                Command {
+                    elevated: None,
+                    directory: &directory,
+                    arguments: &[],
+                    environment: &[],
+                },
+            )
+        })();
+        let pid = match launch {
+            Ok(pid) => pid,
+            Err(error) => {
+                if let Some(queue) = reply {
+                    respond(&queue, SET_MANAGER, [SESSION_UNAVAILABLE]);
+                }
+                return Err(error);
+            }
+        };
+        let desktop = self
+            .sessions
+            .get_mut(&id)
+            .and_then(|s| s.desktop.as_mut())
+            .ok_or("missing desktop")?;
+        desktop.candidate = Some(Candidate {
+            pid,
+            path,
+            reply,
+            expires: now + Duration::from_secs(4),
+        });
+        Ok(())
+    }
+
     pub fn create(
         &mut self,
         dispatcher: &mut Dispatcher<Manager>,
@@ -141,6 +212,10 @@ impl Processes {
                 let child = directory.create_directory(component)?;
                 child.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
                 Some(Desktop {
+                    candidate: None,
+                    restart_at: Duration::ZERO,
+                    manager_path: None,
+                    policy_changed: false,
                     directory: child,
                     state: DesktopState::Detached,
                     retry_at: Duration::ZERO,
@@ -152,7 +227,7 @@ impl Processes {
                 Owner::User(_) => {
                     let launch = Endpoint::SessionLaunch.publish(
                         id,
-                        Principal::Everyone,
+                        &[Principal::Everyone],
                         QueueConfig::new(128, MAX_MESSAGE_BYTES),
                     )?;
                     dispatcher.on_message(
@@ -184,11 +259,13 @@ impl Processes {
         self.sessions.insert(
             id,
             Session {
+                identity: Arc::default(),
                 owner,
                 state: State::Starting,
                 directory,
                 desktop,
                 processes: BTreeMap::new(),
+                logout_at: None,
                 withdraw_until: None,
             },
         );
@@ -214,11 +291,22 @@ impl Processes {
         {
             return Err("session cannot accept this process".into());
         }
+        let elevated = matches!(role, Role::Application { elevated: true, .. });
+        let identity = match (elevated, command.elevated) {
+            (true, Some(identity)) if session.logout_at.is_none() => Arc::new(identity),
+            (false, None) => session.identity.clone(),
+            _ => return Err("missing or invalid launch identity".into()),
+        };
         let launch = Launch::with_context(&context)
+            .user(
+                identity.user,
+                &identity.groups,
+                if elevated { &[] } else { &[ADMINISTRATORS] },
+            )?
             .working_directory(command.directory)?
             .arguments(command.arguments)
             .environment(command.environment);
-        let member = Principal::Identity(&context);
+        let member = Principal::Context(&context);
         session
             .directory
             .set_access(member, ObjectRights::TRAVERSE)?;
@@ -244,7 +332,7 @@ impl Processes {
                 let member = session.processes.remove(&pid).ok_or("missing child")?;
                 session
                     .directory
-                    .set_access(Principal::Identity(&member.context), ObjectRights::empty())?;
+                    .set_access(Principal::Context(&member.context), ObjectRights::empty())?;
                 log!(
                     "sessionmgr: PID {pid} exited ({:?} {})",
                     status.reason,
@@ -270,6 +358,15 @@ impl Processes {
                             }
                         }
                     }
+                    Role::WindowManager => {}
+                    Role::Candidate => {
+                        if let Some(desktop) = &mut session.desktop
+                            && let Some(candidate) = desktop.candidate.take()
+                            && let Some(reply) = candidate.reply
+                        {
+                            respond(&reply, SET_MANAGER, [SESSION_UNAVAILABLE]);
+                        }
+                    }
                     Role::Terminal => session.withdraw(monotonic()?),
                 }
                 Ok(())
@@ -286,10 +383,12 @@ impl Processes {
         session.processes.insert(
             pid,
             Member {
+                identity,
                 child,
                 context,
                 role,
                 inbox: None,
+                window: 0,
                 completed: VecDeque::new(),
                 deadline: None,
             },
@@ -348,7 +447,11 @@ impl Processes {
                             .directory
                             .set_access(principal, PUBLISH | ObjectRights::TRAVERSE)?;
                     }
-                    if respond(queue, CREATE_DESKTOP, [id]) {
+                    let user = match session.owner {
+                        Owner::User(user) => user,
+                        Owner::Approval(_) => 0,
+                    };
+                    if respond(queue, CREATE_DESKTOP, [id, user]) {
                         desktop.state = DesktopState::Creating;
                     }
                     desktop.retry_at = now + GRACE;

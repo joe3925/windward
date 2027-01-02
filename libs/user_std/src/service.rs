@@ -1,19 +1,25 @@
-use crate::abi::{SERVICE_INBOX, SERVICE_SUPERVISOR_EXIT, ServiceInfo};
+use crate::abi::{SERVICE_IDENTITY_QUERY, SERVICE_INBOX, SERVICE_SUPERVISOR_EXIT, ServiceInfo};
 pub use crate::abi::{
     SERVICE_INSTALL as INSTALL, SERVICE_READY as READY, SERVICE_RESTART as RESTART,
     SERVICE_SHUTDOWN as SHUTDOWN, SERVICE_START as START, SERVICE_STATUS as STATUS,
     SERVICE_STOP as STOP,
 };
+use crate::io::Events;
 use crate::ipc::Packet;
+use crate::object::Endpoint;
 use crate::{Error, imports};
 use alloc::boxed::Box;
 use core::error;
 use core::mem::MaybeUninit;
 use core::result;
+use core::time::Duration;
 use user_api::Handle;
-use user_api::message::MessageQueue;
+use user_api::io::IoDomain;
+use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::ObjectRights;
 use user_api::process::Startup;
+use user_api::user_types::message::MIN_QUEUE_SLOTS;
+use user_api::user_types::object::QueueOwner;
 use user_api::user_types::status::is_err;
 
 pub type Result<T> = result::Result<T, Box<dyn error::Error>>;
@@ -24,12 +30,17 @@ pub enum ServiceEvent {
 }
 
 pub fn install(manifest: &str, executable: &str) -> result::Result<(), Error> {
+    install_for(manifest, executable, 0)
+}
+
+pub fn install_for(manifest: &str, executable: &str, user: u64) -> result::Result<(), Error> {
     let status = unsafe {
-        imports::service_install(
+        imports::service_install_for(
             manifest.as_ptr().cast(),
             manifest.len(),
             executable.as_ptr().cast(),
             executable.len(),
+            user,
         )
     };
     Error::check(status, 0)
@@ -38,6 +49,39 @@ pub fn install(manifest: &str, executable: &str) -> result::Result<(), Error> {
 pub fn start(name: &str) -> result::Result<(), Error> {
     let status = unsafe { imports::service_start(name.as_ptr().cast(), name.len()) };
     Error::check(status, 0)
+}
+
+pub fn identity(name: &str) -> Result<u64> {
+    if !(1..=64).contains(&name.len()) {
+        return Err(Error::InvalidArgument.into());
+    }
+    let init = Endpoint::InitInformation.open(0)?;
+    let owner = init.query::<QueueOwner>()?.pid;
+    let mut reply = MessageQueue::create(QueueConfig::new(MIN_QUEUE_SLOTS, 64))?;
+    let mut events = Events::new(&IoDomain::new(0)?, 1)?;
+    events.queue(1, &reply)?;
+    Message::new(
+        SERVICE_IDENTITY_QUERY,
+        name.as_bytes(),
+        &[Grant::queue(reply.handle())],
+    )?
+    .try_send(&init)?;
+    if events.next(Some(Duration::from_secs(2)))? != Some(1) {
+        return Err("Service identity lookup timed out".into());
+    }
+    let message = reply.receive()?.ok_or(Error::InvalidData)?;
+    let descriptor = message.descriptor();
+    if descriptor.sender != owner
+        || descriptor.kind != SERVICE_IDENTITY_QUERY
+        || descriptor.count != 0
+    {
+        return Err(Error::InvalidData.into());
+    }
+    let id = u64::from_le_bytes(message.payload().try_into()?);
+    if id == 0 {
+        return Err("Unknown service identity".into());
+    }
+    Ok(id)
 }
 
 pub struct Service {

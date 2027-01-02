@@ -7,10 +7,12 @@ publish.workspace = true
 
 [features]
 default = ["alloc"]
-alloc = ["dep:windward_protocol", "dep:registry_format"]
+alloc = ["dep:zeroize","dep:windward_protocol", "dep:registry_format", "dep:user_acl"]
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 registry_format = { workspace = true, optional = true }
+user_acl = { workspace = true, optional = true, features = ["api"] }
 user_api.workspace = true
 windward_protocol = { workspace = true, optional = true }
 user_std_abi.workspace = true

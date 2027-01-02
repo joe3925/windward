@@ -1,5 +1,6 @@
 type = "service"
 name = "auth"
+user = "System"
 image = "auth.exe"
 start = "automatic"
 restart = "always"

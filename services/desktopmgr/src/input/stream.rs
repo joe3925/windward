@@ -5,17 +5,20 @@ use core::time::Duration;
 use spin::mutex::Mutex;
 use user_api::input::InputStream;
 use user_api::io::BlockingQueue;
-use user_api::message::MessageQueue;
+use user_api::message::{Message, MessageQueue};
 use user_api::system::monotonic;
 use user_api::user_types::device::input::{
     CAP_KEYBOARD, DEVICE_ADDED, DEVICE_REMOVED, InputEvent, KEY, POINTER, RESET,
 };
 use user_api::{Error, Handle};
+use user_std::input::move_pointer;
 use user_std::io::Events;
-use user_std::object::input_path;
+use user_std::object::{Endpoint, input_path};
 use user_std::service::Result;
 use windward_protocol::input::{DEVICE_CHANGES, NO_LEGACY, RAW_KEYBOARD, RAW_POINTER};
-use windward_protocol::window::Event;
+use windward_protocol::session::{LOGIN_KEY, LOGOUT};
+use windward_protocol::window::{ALT, CTRL, Event};
+use windward_protocol::window::{WindowMode, WindowRole};
 
 pub(crate) struct Worker {
     pub desktops: Arc<Mutex<Desktops, Yield>>,
@@ -104,7 +107,9 @@ impl Worker {
             }
             let desktop = desks.desktop_mut(session).ok_or(Error::InvalidData)?;
             let redraw = desktop.redraw;
+            let pointer = (desktop.seat.pointer, desktop.exclusive());
             let mut leds = None;
+            let mut logout = false;
             if let Some(mut snapshot) = initial {
                 if session.is_none() {
                     snapshot.pressed = [0; 4];
@@ -112,11 +117,11 @@ impl Worker {
                 }
                 if let Some(previous) = desktop.seat.state {
                     if !desktop.exclusive() {
-                        let dx = snapshot.total_x.wrapping_sub(previous.total_x);
-                        let dy = snapshot.total_y.wrapping_sub(previous.total_y);
-                        desktop.seat.move_pointer(
-                            dx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                            dy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        move_pointer(
+                            &mut desktop.seat.pointer,
+                            desktop.seat.pointer_max,
+                            snapshot.total_x.wrapping_sub(previous.total_x),
+                            snapshot.total_y.wrapping_sub(previous.total_y),
                         );
                     }
                     desktop.reset();
@@ -146,17 +151,40 @@ impl Worker {
                     Ok(count) => {
                         if session.is_none() {
                             for event in &events[..count] {
+                                if event.kind == KEY {
+                                    let usage = event.data[0] as u16;
+                                    let pressed = event.data[1] != 0;
+                                    let text = desktop.seat.keyboard.press(usage, pressed, now);
+                                    desktop.seat.keyboard.cancel_repeat();
+                                    if pressed
+                                        && let Some((queue, token)) = &desktop.seat.login_input
+                                    {
+                                        let mut data = [0; 22];
+                                        data[..16].copy_from_slice(token);
+                                        data[16..18].copy_from_slice(&usage.to_le_bytes());
+                                        data[18..].copy_from_slice(
+                                            &(text.unwrap_or_default() as u32).to_le_bytes(),
+                                        );
+                                        let _ =
+                                            Message::new(LOGIN_KEY, &data, &[])?.try_send(queue);
+                                    }
+                                }
                                 if event.kind == POINTER {
-                                    desktop
-                                        .seat
-                                        .move_pointer(event.data[0] as i32, event.data[1] as i32);
+                                    move_pointer(
+                                        &mut desktop.seat.pointer,
+                                        desktop.seat.pointer_max,
+                                        event.data[0] as i32 as i64,
+                                        event.data[1] as i32 as i64,
+                                    );
                                     if let Some(state) = &mut desktop.seat.state {
                                         state.apply(event);
                                     }
                                 }
                             }
                         } else if count != 0 {
-                            leds = desktop.dispatch(&events[..count], now)?.or(leds);
+                            leds = desktop
+                                .dispatch(&events[..count], now, &mut logout)?
+                                .or(leds);
                         }
                     }
                     Err(error) => {
@@ -169,11 +197,15 @@ impl Worker {
                 }
             }
             deadline = desktop.tick(now);
-            if let Some(frame) = desktop.update_cursor(now) {
-                deadline = Some(deadline.map_or(frame, |d| d.min(frame)));
-            }
-            let repaint = !redraw && desktop.redraw;
+            let repaint = (!redraw && desktop.redraw)
+                || pointer != (desktop.seat.pointer, desktop.exclusive());
             drop(desks);
+            if logout
+                && let Some(id) = session
+                && let Ok(control) = Endpoint::SessionControl.open(0)
+            {
+                let _ = Message::new(LOGOUT, &id.get().to_le_bytes(), &[])?.try_send(&control);
+            }
             if repaint {
                 notify(&self.repaint)?;
             }
@@ -194,7 +226,12 @@ impl Worker {
 }
 
 impl Desktop {
-    fn dispatch(&mut self, events: &[InputEvent], now: Duration) -> Result<Option<u8>> {
+    fn dispatch(
+        &mut self,
+        events: &[InputEvent],
+        now: Duration,
+        logout: &mut bool,
+    ) -> Result<Option<u8>> {
         let mut state = self.seat.state.ok_or(Error::InvalidData)?;
         let leds = self.seat.keyboard.leds();
         let mut update_leds = false;
@@ -204,6 +241,14 @@ impl Desktop {
                 KEY if data[0] < 256 => {
                     let held = &mut self.seat.masked_keys[data[0] as usize / 64];
                     let mask = 1u64 << (data[0] % 64);
+                    if self.notice.is_some()
+                        && data[0] == 0x45
+                        && data[1] != 0
+                        && self.seat.keyboard.modifiers() & (CTRL | ALT) == (CTRL | ALT)
+                    {
+                        *held |= mask;
+                        *logout = true;
+                    }
                     if *held & mask != 0 {
                         if data[1] == 0 {
                             *held &= !mask;
@@ -251,14 +296,67 @@ impl Desktop {
                 }
                 POINTER => {
                     if !self.exclusive() {
-                        moved = self.seat.move_pointer(data[0] as i32, data[1] as i32);
+                        moved = move_pointer(
+                            &mut self.seat.pointer,
+                            self.seat.pointer_max,
+                            data[0] as i32 as i64,
+                            data[1] as i32 as i64,
+                        );
+                        if moved
+                            && let Some((id, edges, (x, y), mut bounds)) = self.seat.interaction
+                            && let Some(surface) = self.seat.drag
+                            && self
+                                .windows
+                                .iter()
+                                .any(|w| w.id == surface && w.pid == self.manager && !w.minimized)
+                        {
+                            let dx = self.seat.pointer.0 - x;
+                            let dy = self.seat.pointer.1 - y;
+                            if edges == 0 {
+                                bounds.x = bounds.x.saturating_add(dx);
+                                bounds.y = bounds.y.saturating_add(dy);
+                            } else {
+                                for (origin, size, delta, flags) in [
+                                    (&mut bounds.x, &mut bounds.width, dx, edges >> 2),
+                                    (&mut bounds.y, &mut bounds.height, dy, edges & 3),
+                                ] {
+                                    if flags == 1 {
+                                        let offset =
+                                            delta.clamp(*size as i32 - i32::MAX, *size as i32 - 1);
+                                        *origin = origin.saturating_add(offset);
+                                        *size = size.saturating_add_signed(-offset);
+                                    } else if flags == 2 {
+                                        *size = size
+                                            .saturating_add_signed(delta)
+                                            .clamp(1, i32::MAX as u32);
+                                    }
+                                }
+                            }
+                            if let Some(w) = self.window(id)
+                                && w.mode == WindowMode::Normal
+                                && !w.minimized
+                                && bounds != w.bounds
+                            {
+                                w.normal_bounds = bounds;
+                                w.bounds = bounds;
+                                w.event(Event::ConfigurationChanged);
+                                self.sync_surfaces();
+                            }
+                        }
                         self.hover();
                         changed = data[5];
                         if changed & data[4] != 0
                             && let Some(id) = self.seat.hover
                         {
-                            self.focus(Some(id));
-                            self.seat.drag = true;
+                            if self
+                                .window(id)
+                                .is_some_and(|w| w.role == WindowRole::Application)
+                            {
+                                self.raise(id);
+                                self.focus(Some(id));
+                            }
+                            self.seat.drag = Some(id);
+                            self.seat.interaction = None;
                         }
                     }
                     RAW_POINTER
@@ -330,8 +428,9 @@ impl Desktop {
                             });
                         }
                     }
-                    if data[4] == 0 && self.seat.drag {
-                        self.seat.drag = false;
+                    if data[4] == 0 && self.seat.drag.is_some() {
+                        self.seat.drag = None;
+                        self.seat.interaction = None;
                         self.hover();
                     }
                 }

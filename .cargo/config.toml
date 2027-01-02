@@ -5,5 +5,7 @@ leeward-build = "build --config .cargo/leeward.toml -Zbuild-std=core,alloc,compi
 sdk = "run --release -p windward-sdk"
 
 [patch."https://github.com/joe3925/rustOS"]
+driver_package = { path = "../rustOS/libs/driver_package" }
+user_acl = { path = "../rustOS/libs/user/user_acl" }
 user_api = { path = "../rustOS/libs/user/user_api" }
 registry_format = { path = "../rustOS/libs/registry_format" }

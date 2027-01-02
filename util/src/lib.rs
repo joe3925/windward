@@ -12,7 +12,7 @@ use object::pe::{IMAGE_FILE_DLL, IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_SCN_MEM_EXEC
 use object::read::pe::PeFile64;
 use object::{AddressSize, Architecture, LittleEndian, Object};
 use registry_format::value::Value::{Bool, Str, U32, U64};
-use registry_format::{Key, Message, Value, value};
+use registry_format::{IMAGE_CHECKSUM, Key, Message, Value, image_binding, value};
 use serde::Deserialize;
 use user_api::security::{DeviceInterfaceId, ObjectRights, Privileges};
 use user_api::user_types::security::MAX_DEVICE_GRANTS;
@@ -26,6 +26,12 @@ pub const MAX_MANIFEST: usize = 16 * 1024;
 pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 pub const MAX_SERVICES: usize = 128;
 pub const IMAGE_DIRECTORY: &str = r"C:\system\services\";
+
+pub fn service_binding(name: &str, key: &Key) -> [u8; 32] {
+    let mut definition = key.clone();
+    definition.values.remove(IMAGE_CHECKSUM);
+    image_binding(name, &definition.encode_to_vec())
+}
 
 const DIRECTORIES: &[(&str, u32)] = &[
     ("Authentication", DIRECTORY_AUTHENTICATION),
@@ -41,6 +47,7 @@ const DIRECTORIES: &[(&str, u32)] = &[
 struct Manifest {
     r#type: String,
     name: String,
+    user: String,
     image: String,
     start: String,
     restart: Option<String>,
@@ -133,6 +140,15 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
     if manifest.r#type != "service" || !valid_name(&manifest.name) {
         return Err("invalid service type or name".into());
     }
+    if !(1..=32).contains(&manifest.user.len())
+        || !manifest
+            .user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("invalid service account name".into());
+    }
+    let system = manifest.user.eq_ignore_ascii_case("System");
     let start = match manifest.start.as_str() {
         "automatic" => 2,
         "demand" => 3,
@@ -145,6 +161,7 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
     }
     let mut key = Key::default();
     set(&mut key, "Type", Str("Service".into()));
+    set(&mut key, "User", Str(manifest.user));
     set(
         &mut key,
         "ImagePath",
@@ -164,16 +181,18 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
         privileges |= match privilege.as_str() {
             "launch" => Privileges::LAUNCH,
             "delegate" => Privileges::DELEGATE,
-            "driver-install" => Privileges::DRIVER_INSTALL,
-            "registry-write-settings" => Privileges::REGISTRY_WRITE_SETTINGS,
-            "registry-write-system" => Privileges::REGISTRY_WRITE_SYSTEM,
+            "assign-user" => Privileges::ASSIGN_USER,
             _ => return Err(format!("unknown service privilege {privilege}").into()),
         };
     }
     if !privileges.is_empty() {
         set(&mut key, "RequiredPrivileges", U32(privileges.bits()));
     }
-    for (index, service) in manifest.dependencies.into_iter().enumerate() {
+    let mut required = manifest.dependencies;
+    if !system && !required.iter().any(|name| name == "auth") {
+        required.push("auth".into());
+    }
+    for (index, service) in required.into_iter().enumerate() {
         if !valid_name(&service) || service.eq_ignore_ascii_case(&manifest.name) {
             return Err(format!("invalid service dependency {service}").into());
         }
@@ -221,7 +240,7 @@ pub fn parse(text: &str) -> Result<(String, Key), Box<dyn Error>> {
             manifest.parameters,
         )?;
     }
-    let entries = 1
+    let entries = 2
         + key.values.len()
         + key
             .sub_keys

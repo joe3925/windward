@@ -3,12 +3,13 @@
 use core::time::Duration;
 use user_api::Handle;
 use user_api::message::{Grant, Message};
+use user_api::object::{ObjectRights, Principal};
 use user_api::system::monotonic;
 use user_api::user_types::object::QueueOwner;
 use user_rt::{Dispatcher, Startup};
 use user_std::object::Endpoint;
 use user_std::process::open_process;
-use user_std::service::{Result, Service, ServiceEvent};
+use user_std::service::{Result, Service, ServiceEvent, identity};
 use windward_protocol::session::{LOGIN_BIND, LOGIN_BOUND, PROMPT, SWITCH};
 
 user_rt::service_entry!(run);
@@ -26,7 +27,14 @@ struct Login {
 
 fn run(_: Startup<'_>, service: Service) -> Result<()> {
     let mut dispatcher = Dispatcher::new(3)?;
-    Endpoint::Login.publish_inbox(&service.inbox)?;
+    service.inbox.handle().set_access(
+        Principal::Identity(identity("desktopmgr")?),
+        ObjectRights::OBSERVE,
+    )?;
+    Endpoint::Login.publish_inbox(
+        &service.inbox,
+        &[Principal::Identity(identity("sessionmgr")?)],
+    )?;
     dispatcher.on_service(service, Login::service_event)?;
     dispatcher.before_wait(Login::retry);
     dispatcher.spawn(Login {

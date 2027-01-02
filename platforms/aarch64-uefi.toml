@@ -13,7 +13,7 @@ no_default_features = true
 target = "../../rustOS/drivers/aarch64-leeward-driver.json"
 
 package_catalog = "../../rustOS/platforms/common/drivers.toml"
-package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
+package_selection = ["root", "bootfb", "ramdisplay", "monitormgr", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
 
 [bootloader]
 manifest = "../../rustOS/boot/bootloader/Cargo.toml"

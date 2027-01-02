@@ -2,12 +2,18 @@ use crate::screen::{BLACK, GRAY, Screen, WHITE};
 use alloc::{
     format,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use core::ops::Range;
 use installer::{Action, BASIC, EFI, Installation, Installer, Scheme};
-use user_api::user_types::device::input::{InputEvent, POINTER};
+use spin::Mutex;
+use user_rt::spawn_thread;
+use user_std::input::move_pointer;
 use user_std::log;
+use windward_accounts::{Account, Database};
+use windward_protocol::window::{CAPS_LOCK, SHIFT, key_text};
+use zeroize::{Zeroize, Zeroizing};
 
 struct Row {
     drive: usize,
@@ -17,7 +23,17 @@ struct Row {
     status: &'static str,
 }
 
+pub enum InstallUpdate {
+    Progress {
+        stage: &'static str,
+        percent: u64,
+        path: String,
+    },
+    Finished(Result<(), String>),
+}
+
 pub struct Setup {
+    pub installing: Option<Arc<Mutex<Option<InstallUpdate>>>>,
     pub screen: Screen,
     media: Option<Installer>,
     rows: Vec<Row>,
@@ -25,11 +41,16 @@ pub struct Setup {
     pending: Option<Installation>,
     error: String,
     finished: bool,
+    account: Option<Database>,
+    fields: [Zeroizing<String>; 3],
+    field: usize,
+    caps: bool,
 }
 
 impl Setup {
     pub fn scan(screen: Screen) -> Self {
         let mut setup = Self {
+            installing: None,
             screen,
             rows: Vec::new(),
             media: None,
@@ -37,14 +58,47 @@ impl Setup {
             pending: None,
             error: String::new(),
             finished: false,
+            account: None,
+            fields: Default::default(),
+            field: 0,
+            caps: false,
         };
-        setup.refresh();
+        setup.account_prompt();
         setup
+    }
+    fn account_prompt(&mut self) {
+        let s = &mut self.screen;
+        s.frame("Create the administrator account", "");
+        for (i, label) in ["Username", "Password", "Confirm password"]
+            .iter()
+            .enumerate()
+        {
+            let y = 124 + i as u32 * 52;
+            s.text(22, y, if self.field == i { WHITE } else { GRAY }, label);
+            let value = if i == 0 {
+                self.fields[0].to_string()
+            } else {
+                "*".repeat(self.fields[i].len().min(32))
+            };
+            s.text(
+                204,
+                y,
+                WHITE,
+                &format!("{value}{}", if self.field == i { "_" } else { "" }),
+            );
+        }
+        s.text(
+            22,
+            296,
+            GRAY,
+            "The password is optional. Use up to 128 characters.",
+        );
+        s.text(22, 332, WHITE, &self.error);
     }
     fn refresh(&mut self) {
         let screen = &mut self.screen;
         screen.frame("Finding disks...", "");
-        screen.present(false);
+        screen.present();
         let mut rows = Vec::new();
         let mut cursor = None;
         let mut error = String::new();
@@ -128,7 +182,8 @@ impl Setup {
     }
 
     fn hovered(&self) -> Option<usize> {
-        let (x, y) = self.screen.pointer;
+        let x = (self.screen.pointer.0 as u32).checked_sub(self.screen.left)?;
+        let y = (self.screen.pointer.1 as u32).checked_sub(self.screen.top)?;
         if !(12..self.screen.width - 12).contains(&x) {
             return None;
         }
@@ -151,7 +206,42 @@ impl Setup {
         s.text(s.width - 164, y + 3, color, row.status);
     }
 
-    fn draw(&mut self) {
+    pub fn draw(&mut self) {
+        if let Some(job) = &self.installing {
+            let update = job.lock().take();
+            match update {
+                None => return,
+                Some(InstallUpdate::Progress {
+                    stage,
+                    percent,
+                    path,
+                }) => {
+                    self.screen.progress(stage, percent, &path);
+                    return;
+                }
+                Some(InstallUpdate::Finished(result)) => {
+                    self.installing = None;
+                    match result {
+                        Ok(()) => {
+                            self.finished = true;
+                            self.screen.frame("Installation complete", "");
+                            let y = self.screen.height / 2 - 32;
+                            self.screen
+                                .text(40, y, WHITE, "Remove the installation media.");
+                            self.screen
+                                .text(40, y + 32, WHITE, "Restart the computer manually.");
+                            log!("installer: completed");
+                            return;
+                        }
+                        Err(error) => {
+                            self.error =
+                                format!("Installation failed. Press R to scan again. {error}");
+                            log!("installer: {}", self.error);
+                        }
+                    }
+                }
+            }
+        }
         let s = &mut self.screen;
         let w = s.width;
         let h = s.height;
@@ -178,43 +268,74 @@ impl Setup {
         }
     }
 
-    pub fn input(&mut self, event: &InputEvent, click: bool) {
-        if event.kind == POINTER {
-            let previous = self.hovered();
-            let s = &mut self.screen;
-            let x = s
-                .pointer
-                .0
-                .saturating_add_signed(event.data[0] as i32)
-                .min(s.width - 1);
-            let y = s
-                .pointer
-                .1
-                .saturating_add_signed(event.data[1] as i32)
-                .min(s.height - 1);
-            s.pointer = (x, y);
-            if self.pending.is_none() && !self.finished {
-                let hovered = self.hovered();
-                if click && let Some(index) = hovered {
-                    self.cursor = index;
-                    self.error.clear();
-                    self.draw();
-                } else if previous != hovered {
-                    if let Some(index) = previous {
-                        self.draw_row(index, false);
-                    }
-                    if let Some(index) = hovered {
-                        self.draw_row(index, true);
-                    }
+    pub fn pointer(&mut self, dx: i64, dy: i64, click: bool) {
+        let previous = self.hovered();
+        let screen = &mut self.screen;
+        move_pointer(&mut screen.pointer, screen.pointer_max, dx, dy);
+        if self.account.is_some()
+            && self.installing.is_none()
+            && self.pending.is_none()
+            && !self.finished
+        {
+            let hovered = self.hovered();
+            if click && let Some(index) = hovered {
+                self.cursor = index;
+                self.error.clear();
+                self.draw();
+            } else if previous != hovered {
+                if let Some(index) = previous {
+                    self.draw_row(index, false);
+                }
+                if let Some(index) = hovered {
+                    self.draw_row(index, true);
                 }
             }
-        } else {
-            self.key(event.data[0]);
         }
     }
 
-    fn key(&mut self, key: u32) {
-        if self.finished {
+    pub fn key(&mut self, key: u32, shift: bool) {
+        if self.account.is_none() {
+            self.error.clear();
+            let code = key as u16;
+            match code {
+                0x39 => self.caps = !self.caps,
+                0x2b => self.field = (self.field + 1) % 3,
+                0x28 | 0x58 if self.field < 2 => self.field += 1,
+                0x2a => {
+                    self.fields[self.field].pop();
+                }
+                0x28 | 0x58 => {
+                    if self.fields[1] != self.fields[2] {
+                        self.error = "Passwords do not match.".into();
+                    } else {
+                        self.screen.frame("Preparing the account", "");
+                        self.screen.present();
+                        match Account::new(1000, &self.fields[0], true, self.fields[1].as_bytes()) {
+                            Ok(account) => self.account = Some(Database::initial(account)),
+                            Err(error) => self.error = error.into(),
+                        }
+                    }
+                    self.fields[1].zeroize();
+                    self.fields[2].zeroize();
+                    if self.account.is_some() {
+                        return self.refresh();
+                    }
+                    self.field = 0;
+                }
+                _ => {
+                    if let Some(ch) = key_text(
+                        code,
+                        u16::from(shift) * SHIFT | u16::from(self.caps) * CAPS_LOCK,
+                    ) && !ch.is_control()
+                        && self.fields[self.field].len() < if self.field == 0 { 32 } else { 128 }
+                    {
+                        self.fields[self.field].push(ch)
+                    }
+                }
+            }
+            return self.account_prompt();
+        }
+        if self.finished || self.installing.is_some() {
             return;
         }
         if let Some(plan) = self.pending.take() {
@@ -225,29 +346,35 @@ impl Setup {
                         "Installing Windward",
                         "Keep the installation media connected.",
                     );
-                    self.screen.progress("Preparing volumes", 0);
-                    let media = self.media.as_mut().unwrap();
-                    match media.install(plan, |stage, value| self.screen.progress(stage, value)) {
-                        Ok(()) => {
-                            self.finished = true;
-                            self.screen.frame("Installation complete", "");
-
-                            let y = self.screen.height / 2 - 32;
-                            self.screen
-                                .text(40, y, WHITE, "Remove the installation media.");
-                            self.screen
-                                .text(40, y + 32, WHITE, "Restart the computer manually.");
-                            log!("installer: completed");
-                        }
-                        Err(e) => {
-                            self.media = None;
-                            self.rows.clear();
-                            self.cursor = 0;
-                            self.error = format!("Installation failed. Press R to scan again. {e}");
-                            log!("installer: {}", self.error);
-                            self.draw();
-                        }
+                    self.screen.progress("Preparing volumes", 0, "");
+                    self.screen.present();
+                    let mut media = self.media.take().unwrap();
+                    let account = self.account.as_ref().unwrap().clone();
+                    self.rows.clear();
+                    self.cursor = 0;
+                    let job = Arc::new(Mutex::new(None));
+                    let worker = job.clone();
+                    if let Err(error) = spawn_thread(move || {
+                        let result = media
+                            .install(plan, &account, |stage, percent, path| {
+                                let path = if path.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\\{}", path.replace('/', "\\"))
+                                };
+                                *worker.lock() = Some(InstallUpdate::Progress {
+                                    stage,
+                                    percent,
+                                    path,
+                                });
+                            })
+                            .map_err(|error| error.to_string());
+                        *worker.lock() = Some(InstallUpdate::Finished(result));
+                        Ok(())
+                    }) {
+                        *job.lock() = Some(InstallUpdate::Finished(Err(error.to_string())));
                     }
+                    self.installing = Some(job);
                 }
                 _ => self.pending = Some(plan),
             }

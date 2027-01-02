@@ -9,20 +9,24 @@ use core::time::Duration;
 use outputs::{Activation, Displays, MAX_OUTPUTS};
 use user_api::io::{BlockingQueue, IoDomain};
 use user_api::memory::Protection;
-use user_api::message::{Message, MessageQueue, QueueConfig};
+use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::Principal;
 use user_api::system::monotonic;
-use user_api::user_types::device::display::DisplayMode;
 use user_api::user_types::object::QueueOwner;
 use user_api::user_types::status::{MsgErr, SyscallError};
 use user_api::{Error, Handle};
 use user_rt::{Dispatcher, Startup};
+use user_std::graphics::{
+    AllocateImages, DISPLAY_VERSION, FORMAT_ARGB, FORMAT_BGR, LayerState, PixelFormat, RAW_SCANOUT,
+    SOFTWARE_CLOCK, SwapchainDesc, TEST_ONLY,
+};
 use user_std::ipc::words;
 use user_std::log;
 use user_std::object::Endpoint;
 use user_std::process::open_process;
-use user_std::service::{Result, Service, ServiceEvent};
+use user_std::service::{Result, Service, ServiceEvent, identity};
 use windward_protocol::display;
+use windward_protocol::window::Bounds;
 
 user_rt::service_entry!(run);
 
@@ -92,9 +96,21 @@ fn run(_: Startup<'_>, service: Service) -> Result<()> {
     let domain = IoDomain::new(0)?;
     let mut io = BlockingQueue::new(&domain)?;
     let mut dispatcher = Dispatcher::<Display>::with_domain(&domain, MAX_OUTPUTS + 6)?;
-    let information = Endpoint::DisplayInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
-    let presentation = Endpoint::DisplayPresentation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
-    let control = Endpoint::DisplayControl.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let information = Endpoint::DisplayInformation.publish(
+        0,
+        &[Principal::Everyone],
+        QueueConfig::new(128, 65536),
+    )?;
+    let presentation = Endpoint::DisplayPresentation.publish(
+        0,
+        &[Principal::Everyone],
+        QueueConfig::new(128, 65536),
+    )?;
+    let control = Endpoint::DisplayControl.publish(
+        0,
+        &[Principal::Identity(identity("sessionmgr")?)],
+        QueueConfig::new(128, 65536),
+    )?;
     dispatcher.on_service(service, |display, dispatcher, event| {
         if matches!(event, ServiceEvent::Shutdown) {
             display.stop_input();
@@ -158,9 +174,10 @@ impl Display {
         {
             let Some(output) = self.displays.outputs.get(&binding.id).filter(|output| {
                 output.pending.is_none()
-                    && output.active.as_ref().is_some_and(|writer| {
-                        writer.activation.token == binding.token
-                    })
+                    && output
+                        .active
+                        .as_ref()
+                        .is_some_and(|writer| writer.activation.token == binding.token)
             }) else {
                 self.stop_input();
                 return Ok(Some(wake));
@@ -171,14 +188,19 @@ impl Display {
                 && dispatcher.service()?.inbox.peek()?.is_none()
             {
                 if now >= start_at {
-                    let mut data = [0; 24];
+                    let mut data = [0; 25];
+                    data[24] = u8::from(output.active.as_ref().is_some_and(|w| w.raw_mapped));
                     data[..16].copy_from_slice(&binding.token);
                     data[16..20].copy_from_slice(&output.mode.width.to_le_bytes());
-                    data[20..].copy_from_slice(&output.mode.height.to_le_bytes());
-                    binding.start_at = Message::new(display::START_INPUT, &data, &[])?
-                        .send(queue)
-                        .is_err()
-                        .then_some(now + Duration::from_millis(10));
+                    data[20..24].copy_from_slice(&output.mode.height.to_le_bytes());
+                    binding.start_at = Message::new(
+                        display::START_INPUT,
+                        &data,
+                        &[Grant::presentation(&output.adapter.device)],
+                    )?
+                    .send(queue)
+                    .is_err()
+                    .then_some(now + Duration::from_millis(10));
                 }
                 if let Some(retry) = binding.start_at {
                     wake = wake.min(retry);
@@ -260,7 +282,7 @@ impl Display {
         let Some(Request {
             kind: display::AUTHORIZE,
             sender,
-            words: [id, desktop, fullscreen, request, input],
+            words: [id, desktop, fullscreen, request, input, session],
             attachment: Some(reply),
         }) = Request::receive(control)?
         else {
@@ -291,6 +313,7 @@ impl Display {
         }
         let next = Activation {
             desktop,
+            session,
             fullscreen,
             token,
             request,
@@ -308,9 +331,7 @@ impl Display {
         output.pending = Some((monotonic()? + STOP_TIMEOUT, next));
         if let Some(writer) = output.active.as_mut() {
             writer.visible = false;
-            if writer.view.is_some()
-                && let Some(queue) = writer.notifications.as_ref()
-            {
+            if let Some(queue) = writer.notifications.as_ref() {
                 let _ = Message::new(display::STOP, &writer.activation.token, &[])?.send(queue);
                 return Ok(());
             }
@@ -324,13 +345,20 @@ impl Display {
         dispatcher: &mut Dispatcher<Self>,
         presentation: &mut MessageQueue,
     ) -> Result<()> {
-        let Some(Request {
-            sender,
-            kind,
-            words: [id, epoch],
-            attachment,
-        }) = Request::receive(presentation)?
-        else {
+        let Some(mut message) = presentation.receive()? else {
+            return Ok(());
+        };
+        let descriptor = message.descriptor();
+        if descriptor.flags != 0 || descriptor.count > 1 {
+            return Ok(());
+        }
+        let sender = descriptor.sender;
+        let kind = descriptor.kind;
+        let attachment = message.attachments[0].take();
+        let Some((token, body)) = message.payload().split_first_chunk::<16>() else {
+            return Ok(());
+        };
+        let Some([id, epoch]) = words(token) else {
             return Ok(());
         };
         let Some(output) = self.displays.outputs.get_mut(&id) else {
@@ -343,7 +371,79 @@ impl Display {
         if activation.token[8..] != epoch.to_le_bytes() {
             return Ok(());
         }
-        if kind == display::BIND_INPUT {
+        if kind == display::CAPTURE
+            && output.pending.is_none()
+            && activation.session != 0
+            && writer.visible
+        {
+            let Some(queue) =
+                attachment.filter(|q| matches!(q.query(),Ok(QueueOwner{pid}) if pid==sender))
+            else {
+                return Ok(());
+            };
+            let now = monotonic()?;
+            if !matches!(body, [0] | [1])
+                || writer
+                    .capture
+                    .as_ref()
+                    .is_some_and(|(until, _, _, _)| now < *until)
+            {
+                let _ = Message::new(display::CAPTURE_RESULT, &[], &[])?.send(&queue);
+                return Ok(());
+            }
+            let desktop = if activation.fullscreen == 0 {
+                writer.notifications.as_ref()
+            } else {
+                self.input
+                    .as_ref()
+                    .filter(|b| b.token == *token)
+                    .and_then(|b| b.queue.as_ref())
+            };
+            let mut request = token.to_vec();
+            request.extend_from_slice(&sender.to_le_bytes());
+            if let Some(desktop) = desktop
+                && Message::new(display::CHECK_CAPTURE, &request, &[])?
+                    .send(desktop)
+                    .is_ok()
+            {
+                writer.capture = Some((now + Duration::from_secs(1), sender, body[0] != 0, queue));
+            }
+            return Ok(());
+        }
+        if kind == display::CAPTURE_RESULT
+            && sender == activation.desktop
+            && output.pending.is_none()
+            && writer.visible
+        {
+            let Some([caller, allowed]) = words(body) else {
+                return Ok(());
+            };
+            if let Some((until, _, cursor, queue)) =
+                writer.capture.take_if(|(_, pid, _, _)| *pid == caller)
+            {
+                let now = monotonic()?;
+                if allowed == 1
+                    && now < until
+                    && activation.session != 0
+                    && let Some(image) = writer.image
+                    && let Ok(section) = output.adapter.capture(cursor)
+                {
+                    let mut data = token.to_vec();
+                    data.extend_from_slice(&u64::try_from(now.as_nanos())?.to_le_bytes());
+                    data.extend_from_slice(&image.to_le_bytes());
+                    let _ = Message::new(
+                        display::CAPTURE_RESULT,
+                        &data,
+                        &[Grant::view(section.handle())],
+                    )?
+                    .send(&queue);
+                } else {
+                    let _ = Message::new(display::CAPTURE_RESULT, &[], &[])?.send(&queue);
+                }
+            }
+            return Ok(());
+        }
+        if kind == display::BIND_INPUT && body.is_empty() {
             if sender == activation.desktop
                 && sender != 0
                 && let Some(binding) = &mut self.input
@@ -369,35 +469,183 @@ impl Display {
         }
         match (kind, attachment) {
             (display::CONNECT, Some(reply))
-                if writer.view.is_none()
+                if writer.notifications.is_none()
                     && matches!(reply.query(), Ok(QueueOwner { pid }) if pid == sender) =>
             {
-                let mut mode = [0; 16 + DisplayMode::SIZE];
-                mode[..16].copy_from_slice(&activation.token);
-                mode[16..].copy_from_slice(&output.mode.to_le_bytes());
-                if Message::new(display::MODE, &mode, &[])?
+                let mut raw = 0;
+                let settings = if activation.fullscreen != 0 {
+                    let Some((bytes, &[request])) = body.split_first_chunk() else {
+                        return Ok(());
+                    };
+                    raw = request;
+                    let Some(settings) = SwapchainDesc::decode(u64::from_le_bytes(*bytes)) else {
+                        return Ok(());
+                    };
+                    settings
+                } else if body.is_empty() {
+                    SwapchainDesc::default()
+                } else {
+                    return Ok(());
+                };
+                if raw != 0 {
+                    if settings.buffers != 1 || raw > 2 {
+                        return Ok(());
+                    }
+                    if output.adapter.caps.flags & RAW_SCANOUT != 0
+                        && let Ok((image, section)) = unsafe { output.adapter.raw_scanout() }
+                    {
+                        let mut mode = token.to_vec();
+                        mode.extend_from_slice(&image.to_le_bytes());
+                        if Message::new(display::RAW_OFFER, &mode, &[])?
+                            .send(&reply)
+                            .is_ok()
+                        {
+                            writer.raw = Some(section);
+                            writer.notifications = Some(reply);
+                        } else {
+                            self.displays.finish_switch(id, dispatcher);
+                        }
+                        return Ok(());
+                    }
+                    if raw == 2 {
+                        let _ = Message::new(display::RAW_UNAVAILABLE, token, &[])?.send(&reply);
+                        self.displays.finish_switch(id, dispatcher);
+                        return Ok(());
+                    }
+                }
+                let promoted = activation.fullscreen == 0
+                    && activation.session != 0
+                    && output.adapter.caps.flags & SOFTWARE_CLOCK != 0
+                    && output.adapter.caps.layers >= 2
+                    && output.adapter.caps.max_slots >= 3;
+                let mut request = AllocateImages {
+                    version: DISPLAY_VERSION,
+                    generation: output.adapter.caps.generation,
+                    epoch,
+                    writer: sender,
+                    desktop: activation.desktop,
+                    slots: if promoted { 3 } else { settings.buffers as u32 },
+                    policy: settings.policy as u32,
+                    format: if settings.format == PixelFormat::Argb8888 {
+                        FORMAT_ARGB
+                    } else {
+                        FORMAT_BGR
+                    },
+                };
+                let allocated = output.adapter.allocate(request).or_else(|error| {
+                    if !promoted {
+                        return Err(error);
+                    }
+                    request.slots = 2;
+                    output.adapter.allocate(request)
+                });
+                let (image, images) = match allocated {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        log!("display: allocation for {id} failed ({error})");
+                        let _ = Message::new(display::LOST, token, &[])?.send(&reply);
+                        self.displays.finish_switch(id, dispatcher);
+                        return Ok(());
+                    }
+                };
+                writer.image = Some(image);
+                writer.slots = request.slots;
+                let mut mode = activation.token.to_vec();
+                mode.extend_from_slice(&output.mode.refresh_millihertz().to_le_bytes());
+                mode.extend_from_slice(&writer.slots.to_le_bytes());
+                mode.extend_from_slice(&image.to_le_bytes());
+                let grants = [
+                    Grant::presentation(&output.adapter.device),
+                    Grant::view(images.handle()),
+                ];
+                if Message::new(display::STREAM, &mode, &grants)?
                     .send(&reply)
                     .is_ok()
                 {
                     writer.notifications = Some(reply);
                 }
             }
-            (display::MAP, Some(view)) if writer.view.is_none() => {
-                let Some(queue) = writer.notifications.as_ref() else {
-                    return Ok(());
-                };
-                if output.scanout.map(&view, Protection::ReadWrite).is_ok() {
-                    writer.view = Some(view);
-                    if Message::new(display::MAPPED, &activation.token, &[])?
-                        .send(queue)
-                        .is_err()
-                        && output.revoke(dispatcher).is_err()
+            (display::RAW_VIEW, Some(view)) if body.is_empty() && !writer.raw_mapped => {
+                if let Some(section) = &writer.raw
+                    && let Some(queue) = &writer.notifications
+                {
+                    if section.map(&view, Protection::ReadWrite).is_ok()
+                        && Message::new(display::RAW_READY, token, &[])?
+                            .send(queue)
+                            .is_ok()
                     {
-                        self.displays.outputs.remove(&id);
+                        writer.raw_mapped = true;
+                    } else {
+                        self.displays.finish_switch(id, dispatcher);
                     }
                 }
             }
-            (display::FRAME, None) if writer.view.is_some() && !writer.visible => {
+            (display::LAYERS, None) if activation.fullscreen == 0 && writer.slots == 3 => {
+                let Some(queue) = writer.notifications.as_ref() else {
+                    return Ok(());
+                };
+                let Ok(bytes) = body.try_into() else {
+                    return Ok(());
+                };
+                let rect = Bounds::from_le_bytes(bytes);
+                let mut layers = Vec::new();
+                if rect.valid()
+                    && rect.width <= output.mode.width
+                    && rect.height <= output.mode.height
+                    && output.mode.width <= 65535
+                    && output.mode.height <= 65535
+                {
+                    let (width, height) = (output.mode.width, output.mode.height);
+                    layers.push(LayerState {
+                        enabled: 1,
+                        alpha: 255,
+                        width,
+                        height,
+                        src_width: width << 16,
+                        src_height: height << 16,
+                        ..LayerState::default()
+                    });
+                    layers.push(LayerState {
+                        id: 1,
+                        z: 1,
+                        slot: 2,
+                        enabled: 1,
+                        alpha: 255,
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        src_width: rect.width << 16,
+                        src_height: rect.height << 16,
+                        ..LayerState::default()
+                    });
+                }
+                let mode = output.mode_index;
+                let active = !layers.is_empty()
+                    && output
+                        .adapter
+                        .commit(mode, TEST_ONLY, &layers)
+                        .and_then(|_| output.adapter.commit(mode, 0, &layers))
+                        .is_ok();
+                if !active && output.adapter.commit(mode, 0, &[]).is_err() {
+                    self.displays.finish_switch(id, dispatcher);
+                    return Ok(());
+                }
+                let mut data = token.to_vec();
+                data.push(active as u8);
+                if Message::new(display::LAYER_RESULT, &data, &[])?
+                    .send(queue)
+                    .is_err()
+                {
+                    self.displays.finish_switch(id, dispatcher);
+                }
+            }
+            (display::FIRST_PRESENT, None)
+                if body.is_empty()
+                    && (writer.raw.is_none() || writer.raw_mapped)
+                    && writer.notifications.is_some()
+                    && !writer.visible =>
+            {
                 writer.visible = activation.notify(display::VISIBLE);
             }
             _ => {}

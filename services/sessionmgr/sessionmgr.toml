@@ -1,12 +1,13 @@
 type = "service"
 name = "sessionmgr"
+user = "System"
 image = "sessionmgr.exe"
 start = "automatic"
 restart = "always"
 install_services = true
 dependencies = ["display"]
 directories = ["SessionManager", "Sessions"]
-privileges = ["launch", "delegate", "registry-write-settings", "driver-install"]
+privileges = ["assign-user", "launch", "delegate"]
 
 [parameters]
 WorkingDirectory = 'C:\'

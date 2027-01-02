@@ -12,6 +12,7 @@ test = false
 bench = false
 
 [dependencies]
+embedded-graphics = "0.8.2"
 spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
 user_api.workspace = true
 user_rt.workspace = true

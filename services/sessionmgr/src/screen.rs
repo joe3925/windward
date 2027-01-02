@@ -27,6 +27,7 @@ enum Phase {
 #[derive(Default)]
 pub struct Output {
     pub fullscreen: u64,
+    pub window: u64,
     request: u64,
     phase: Phase,
     retry: Duration,
@@ -71,6 +72,7 @@ impl Screen {
         for output in self.outputs.values_mut() {
             *output = Output {
                 fullscreen: output.fullscreen,
+                window: output.window,
                 ..Output::default()
             };
         }
@@ -170,6 +172,7 @@ impl Screen {
             {
                 match descriptor.kind {
                     display::LOST => {
+                        output.set_writer(0);
                         output.request = 0;
                         output.phase = Phase::Pending;
                         output.retry = now + RETRY;
@@ -191,20 +194,32 @@ impl Screen {
                                 respond(
                                     queue,
                                     display::ACTIVATE_INPUT,
-                                    [id, generation, self.display, target, output.fullscreen],
+                                    [
+                                        id,
+                                        generation,
+                                        self.display,
+                                        target,
+                                        output.fullscreen,
+                                        output.window,
+                                    ],
                                 )
                             });
-                        let sent = input_ready && inbox(writer).is_some_and(|queue| {
-                            if output.fullscreen == 0 {
-                                respond(
-                                    queue,
-                                    session::ACTIVATE,
-                                    [id, generation, self.display, target],
-                                )
-                            } else {
-                                respond(queue, session::ACTIVATE, [id, generation, self.display])
-                            }
-                        });
+                        let sent = input_ready
+                            && inbox(writer).is_some_and(|queue| {
+                                if output.fullscreen == 0 {
+                                    respond(
+                                        queue,
+                                        session::ACTIVATE,
+                                        [id, generation, self.display, target],
+                                    )
+                                } else {
+                                    respond(
+                                        queue,
+                                        session::ACTIVATE,
+                                        [id, generation, self.display, output.window],
+                                    )
+                                }
+                            });
                         if sent {
                             output.phase = Phase::Cleared(generation);
                             output.retry = now + FRAME_TIMEOUT;
@@ -296,6 +311,7 @@ impl Screen {
                 if let Some(output) = self.outputs.get_mut(&id) {
                     *output = Output {
                         fullscreen: output.fullscreen,
+                        window: output.window,
                         ..Output::default()
                     };
                 }
@@ -306,9 +322,20 @@ impl Screen {
             if now < output.retry {
                 continue;
             }
+            if output.fullscreen != 0 && matches!(output.phase, Phase::Cleared(_)) {
+                output.set_writer(0);
+            }
             let request = next()?;
             let input = u64::from(self.input == Some(id));
-            let data = [id, self.desktop, output.fullscreen, request, input].map(u64::to_le_bytes);
+            let data = [
+                id,
+                self.desktop,
+                output.fullscreen,
+                request,
+                input,
+                self.session.unwrap_or_default(),
+            ]
+            .map(u64::to_le_bytes);
             if Message::new(display::AUTHORIZE, data.as_flattened(), &grants)?
                 .send(control)
                 .is_err()

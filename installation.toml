@@ -1,7 +1,19 @@
 apps = []
 
 [[registry]]
+path = 'SETTINGS\DefaultUser\Desktop'
+
+[registry.values]
+WindowManager = 'C:\system\windowmgr.exe'
+
+[[registry]]
 path = 'SETTINGS\Appearance\Cursors'
+
+[registry.values]
+Arrow = 'C:\system\assets\arrow.cursor'
+
+[[registry]]
+path = 'SETTINGS\DefaultUser\Appearance\Cursors'
 
 [registry.values]
 Arrow = 'C:\system\assets\arrow.cursor'

@@ -1,0 +1,17 @@
+[package]
+name = "windward_accounts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+constant_time_eq = { version = "0.6", default-features = false }
+prost = { version = "0.14", default-features = false, features = ["derive"] }
+zeroize.workspace = true
+user_api.workspace = true
+user_acl.workspace = true
+windward_protocol.workspace = true
+
+[lints]
+workspace = true

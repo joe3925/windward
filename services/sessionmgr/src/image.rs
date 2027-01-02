@@ -8,10 +8,10 @@ use object::pe::{
     IMAGE_FILE_DLL, IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
 };
 use object::read::pe::PeFile64;
+use registry_format::{image_binding, image_checksum};
 use serde::Deserialize;
 use toml::from_str;
-use user_api::Handle;
-use user_api::system::driver_prepare_install;
+use user_api::system::driver_validate;
 use user_api::user_types::security::{MAX_IMAGE_BYTES, MAX_IMAGE_LIBRARIES};
 use user_api::user_types::syscall::MAX_DRIVER_MANIFEST_BYTES;
 use user_std::Error;
@@ -33,7 +33,7 @@ struct Application {
 pub(super) enum Target {
     File(String),
     Snapshot(Image),
-    Driver { path: String, package: Handle },
+    Driver { path: String, package: Vec<u8> },
 }
 
 impl Target {
@@ -125,7 +125,12 @@ pub(super) fn resolve(mut image: String, launch: Launch<'_>) -> Result<Target> {
             if cancelled() {
                 return Err(Error::SessionClosing.into());
             }
-            let package = driver_prepare_install(&config, &dll)?;
+            driver_validate(&config, &dll)?;
+            let mut package =
+                image_checksum(&image_binding("DriverApproval", &config), &dll).to_vec();
+            package.extend_from_slice(manifest.as_bytes());
+            package.push(0);
+            package.extend_from_slice(image.as_bytes());
             return Ok(Target::Driver {
                 path: image,
                 package,

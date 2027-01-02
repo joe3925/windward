@@ -17,7 +17,7 @@ use processes::{EXIT_BASE, PUBLISH, Processes, State};
 use registry_format::{Key, Message};
 use user_api::io::{BlockingQueue, IoDomain};
 use user_api::message::{MessageQueue, QueueConfig};
-use user_api::object::Principal;
+use user_api::object::{ObjectRights, Principal};
 use user_api::system::monotonic;
 use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_api::user_types::object::QueueOwner;
@@ -25,8 +25,12 @@ use user_rt::{Dispatcher, Startup};
 use user_std::ipc::Packet;
 use user_std::object::{Directory, Endpoint};
 use user_std::process::open_process;
-use user_std::service::{Result, Service, ServiceEvent};
-use windward_protocol::session::{AUTH_BIND, LOGIN_BIND, LOGIN_BOUND, MAX_DESKTOPS};
+use user_std::registry::registry_watch;
+use user_std::service::{Result, Service, ServiceEvent, identity};
+use windward_protocol::session::{
+    AUTH_BIND, LOCK, LOGIN_BIND, LOGIN_BOUND, LOGOUT, MAX_DESKTOPS, REGISTER,
+};
+use windward_protocol::window::MANAGER_READY;
 
 user_rt::service_entry!(run);
 
@@ -39,6 +43,7 @@ const DISPLAY_EXIT: u64 = 6;
 const DESKTOP_EXIT: u64 = 7;
 const LOGIN_EXIT: u64 = 8;
 const IMAGE_READY: u64 = 9;
+const POLICY_CHANGED: u64 = 10;
 
 struct Manager {
     controller: Control,
@@ -67,8 +72,24 @@ fn run(startup: Startup<'_>, service: Service) -> Result<()> {
         None
     };
     let domain = IoDomain::new(0)?;
-    let information = Endpoint::SessionInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
-    let control = Endpoint::SessionControl.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let information = Endpoint::SessionInformation.publish(
+        0,
+        &[Principal::Everyone],
+        QueueConfig::new(128, 65536),
+    )?;
+    let control = Endpoint::SessionControl.publish(
+        0,
+        &[
+            Principal::Identity(identity("auth")?),
+            Principal::Identity(identity("login")?),
+            Principal::Identity(identity("desktopmgr")?),
+        ],
+        QueueConfig::new(128, MAX_MESSAGE_BYTES),
+    )?;
+    control.handle().set_access(
+        Principal::Identity(identity("display")?),
+        ObjectRights::OBSERVE,
+    )?;
     let replies = MessageQueue::create(QueueConfig::new(256, MAX_MESSAGE_BYTES))?;
     let processes = Processes {
         root: Directory::Sessions.open(0, PUBLISH)?,
@@ -102,8 +123,32 @@ fn run(startup: Startup<'_>, service: Service) -> Result<()> {
         while queue.discard()? {}
         Ok(())
     })?;
+    let changes = MessageQueue::create(QueueConfig::new(4, 4096))?;
+    registry_watch("POLICY", &changes)?;
+    dispatcher.on_queue(POLICY_CHANGED, changes, |state, _, queue| {
+        while queue.discard()? {}
+        for session in state.processes.sessions.values_mut() {
+            if let Some(desktop) = &mut session.desktop {
+                desktop.policy_changed = true;
+                desktop.restart_at = Duration::ZERO;
+            }
+        }
+        Ok(())
+    })?;
     dispatcher.on_message(INFORMATION, information, |state, dispatcher, packet| {
-        state.request(dispatcher, packet, None);
+        if matches!(packet.kind, MANAGER_READY | REGISTER | LOCK | LOGOUT) {
+            if state.processes.membership.contains_key(&packet.sender) {
+                let now = monotonic()?;
+                state
+                    .controller
+                    .refresh(&mut state.processes, dispatcher, now)?;
+                state
+                    .controller
+                    .receive(&mut state.processes, dispatcher, packet, now);
+            }
+        } else {
+            state.request(dispatcher, packet, None);
+        }
         Ok(())
     })?;
     dispatcher.on_queue(CONTROL, control, |state, dispatcher, queue| {
@@ -175,11 +220,11 @@ fn run(startup: Startup<'_>, service: Service) -> Result<()> {
             processes,
         } = state;
         let now = monotonic()?;
-        if controller.shutdown {
-            for session in processes.sessions.values_mut() {
-                if session.state != State::Closing {
-                    session.withdraw(now);
-                }
+        for session in processes.sessions.values_mut() {
+            if session.state != State::Closing
+                && (controller.shutdown || session.logout_at.is_some_and(|at| now >= at))
+            {
+                session.withdraw(now);
             }
         }
         controller.refresh(processes, dispatcher, now)?;

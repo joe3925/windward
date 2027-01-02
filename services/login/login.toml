@@ -1,5 +1,6 @@
 type = "service"
 name = "login"
+user = "System"
 image = "login.exe"
 start = "automatic"
 restart = "always"

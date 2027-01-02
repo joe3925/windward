@@ -21,6 +21,8 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 toml = "0.9.12"
 user_api.workspace = true
+user_acl.workspace = true
+windward_protocol.workspace = true
 windward_util.workspace = true
 
 [lints]

@@ -1,27 +1,33 @@
 use crate::approval::Approval;
-use crate::ipc::respond;
+use crate::ipc::{path, respond};
 use crate::processes::{Command, DesktopState, LAUNCH, Owner, Processes, Role, State};
 use crate::screen::Screen;
 use crate::{DESKTOP_EXIT, Manager};
+use alloc::format;
 use alloc::string::String;
-use core::str::from_utf8;
+use alloc::sync::Arc;
 use core::time::Duration;
+use registry_format::value::Value;
 use user_api::Handle;
 use user_api::message::Message;
 use user_api::object::{ObjectRights, Principal};
 use user_api::security::{Privileges, create_context};
 use user_api::user_types::object::QueueOwner;
 use user_rt::Dispatcher;
+use user_std::abi::{OK, SESSION_ACCESS_DENIED, SESSION_UNAVAILABLE};
 use user_std::ipc::{Packet, words};
 use user_std::log;
 use user_std::object::{Directory, Endpoint};
+use user_std::policy::{ALLOW_LAUNCH, Policy, WINDOW_MANAGER};
 use user_std::process::open_process;
+use user_std::registry::{read_key, set_value};
 use user_std::service::Result;
 use windward_protocol::session::{
-    APPROVAL_CHALLENGE, APPROVAL_DECISION, APPROVAL_READY, AUTH_BEGIN, AUTH_CANCEL, AUTH_PENDING,
-    AUTH_RESULT, DESKTOP_CLOSED, DESKTOP_READY, FULLSCREEN, LOCK, LOGIN_PID, LOGOUT, PROMPT,
-    REGISTER, SWITCH,
+    ACCOUNT_CLOSED, ACCOUNT_LOGOUT, APPROVAL_CHALLENGE, APPROVAL_DECISION, APPROVAL_READY,
+    AUTH_BEGIN, AUTH_CANCEL, AUTH_PENDING, AUTH_RESULT, AccountIdentity, DESKTOP_CLOSED,
+    DESKTOP_READY, FULLSCREEN, LOCK, LOGIN_PID, LOGOUT, LOGOUT_NOTICE, PROMPT, REGISTER, SWITCH,
 };
+use windward_protocol::window::{ASSIGN_MANAGER, MANAGER_READY, SET_MANAGER};
 
 #[derive(Default)]
 pub struct Control {
@@ -46,6 +52,16 @@ struct Attempt {
     token: [u8; 16],
     expires: Duration,
     terminal: bool,
+}
+
+fn manager_change_allowed(identity: &AccountIdentity) -> bool {
+    Policy::load()
+        .and_then(|policy| {
+            policy
+                .for_user(identity.user, &identity.groups)?
+                .allows_manager_change()
+        })
+        .unwrap_or(false)
 }
 
 impl Control {
@@ -199,6 +215,61 @@ impl Control {
             session.state = State::Active;
             log!("sessionmgr: activated session {id}");
         }
+        if let Some(id) = self.active
+            && let Some(session) = processes.sessions.get_mut(&id)
+            && session.state != State::Closing
+            && let Owner::User(user) = session.owner
+            && let Some(desktop) = &mut session.desktop
+            && desktop.state == DesktopState::Ready
+        {
+            if let Some(candidate) = &desktop.candidate {
+                if now >= candidate.expires
+                    && let Some(member) = session.processes.get_mut(&candidate.pid)
+                {
+                    member.stop(now);
+                }
+            } else if now >= desktop.restart_at {
+                let running = session
+                    .processes
+                    .values()
+                    .any(|m| m.role == Role::WindowManager);
+                if !running || desktop.policy_changed {
+                    desktop.restart_at = now + Duration::from_secs(3);
+                    let result = (|| -> Result<String> {
+                        let policy = Policy::load()?;
+                        let rules = policy.for_user(user, &session.identity.groups)?;
+                        let preference;
+                        let manager = match rules.string(WINDOW_MANAGER)? {
+                            Some(required) => required,
+                            None => {
+                                preference = read_key(&format!("USERS/{user}/Desktop"))?;
+                                preference
+                                    .string("WindowManager")
+                                    .ok_or("missing window manager")?
+                            }
+                        };
+                        path(manager.as_bytes(), None)
+                            .filter(|s| s.ends_with(".exe"))
+                            .ok_or_else(|| "invalid window manager".into())
+                    })();
+                    match result {
+                        Ok(executable)
+                            if running && desktop.manager_path.as_ref() == Some(&executable) =>
+                        {
+                            desktop.policy_changed = false;
+                        }
+                        Ok(executable) => {
+                            if let Err(error) =
+                                processes.start_manager(dispatcher, id, executable, None, now)
+                            {
+                                log!("sessionmgr: window manager launch failed ({error})");
+                            }
+                        }
+                        Err(error) => log!("sessionmgr: cannot resolve window manager ({error})"),
+                    }
+                }
+            }
+        }
         if self.notify_provider
             && let Some(provider) = &self.provider
         {
@@ -236,6 +307,118 @@ impl Control {
             attachment,
         } = packet;
         if sender == processes.desktop_pid && attachment.is_none() {
+            if kind == ASSIGN_MANAGER {
+                let Some([id, pid]) = words(&data) else {
+                    return;
+                };
+                let Some(session) = processes.sessions.get_mut(&id) else {
+                    return;
+                };
+                let Some(desktop) = &mut session.desktop else {
+                    return;
+                };
+                if !desktop.candidate.as_ref().is_some_and(|c| c.pid == pid) {
+                    return;
+                }
+                let Some(candidate) = desktop.candidate.take() else {
+                    return;
+                };
+                for (&other, member) in &mut session.processes {
+                    if other == pid {
+                        member.role = Role::WindowManager;
+                    } else if member.role == Role::WindowManager {
+                        member.stop(now);
+                    }
+                }
+                log!("sessionmgr: session {id} assigned window manager PID {pid}");
+                let startup = desktop
+                    .manager_path
+                    .replace(candidate.path.clone())
+                    .is_none();
+                if let Some(reply) = candidate.reply {
+                    let Owner::User(user) = session.owner else {
+                        return;
+                    };
+                    let status = if session.logout_at.is_some()
+                        || !manager_change_allowed(&session.identity)
+                    {
+                        desktop.policy_changed = true;
+                        desktop.restart_at = Duration::ZERO;
+                        SESSION_ACCESS_DENIED
+                    } else if set_value(
+                        &format!("USERS/{user}/Desktop"),
+                        "WindowManager",
+                        Value::Str(candidate.path),
+                    )
+                    .is_ok()
+                    {
+                        OK
+                    } else {
+                        SESSION_UNAVAILABLE
+                    };
+                    respond(&reply, SET_MANAGER, [status]);
+                }
+                if startup && let Owner::User(user) = session.owner {
+                    if !Policy::load()
+                        .and_then(|policy| {
+                            policy
+                                .for_user(user, &session.identity.groups)?
+                                .allows(ALLOW_LAUNCH)
+                        })
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    let directory = format!(r"C:\Users\{}", session.identity.profile);
+                    for key_path in [
+                        String::from("SETTINGS/Startup"),
+                        format!("USERS/{user}/Startup"),
+                    ] {
+                        let Ok(key) = read_key(&key_path) else {
+                            continue;
+                        };
+                        for name in key.values.keys() {
+                            let Some(image) = key
+                                .string(name)
+                                .and_then(|s| path(s.as_bytes(), None))
+                                .filter(|s| s.ends_with(".exe"))
+                            else {
+                                continue;
+                            };
+                            let Some(launch) = processes.last_launch.checked_add(1) else {
+                                return;
+                            };
+                            let command = Command {
+                                elevated: None,
+                                directory: &directory,
+                                arguments: &[],
+                                environment: &[],
+                            };
+                            let result = create_context(&image, Privileges::empty(), &[])
+                                .map_err(Into::into)
+                                .and_then(|context| {
+                                    processes.spawn(
+                                        dispatcher,
+                                        id,
+                                        Role::Application {
+                                            launch,
+                                            elevated: false,
+                                        },
+                                        context,
+                                        command,
+                                    )
+                                });
+                            match result {
+                                Ok(_) => processes.last_launch = launch,
+                                Err(error) => {
+                                    log!("sessionmgr: startup failed for {name} ({error})")
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             if matches!(kind, DESKTOP_READY | DESKTOP_CLOSED) {
                 let Some([id]) = words(&data) else { return };
                 let Some(desktop) = processes
@@ -279,15 +462,19 @@ impl Control {
                         .and_then(Approval::selected_desktop)
                         .is_none() =>
                 {
-                    if let Some([target, output, writer]) = words(&data)
+                    if let Some([target, output, writer, window]) = words(&data)
                         && target == id
                         && (writer == 0
                             || session.processes.get(&writer).is_some_and(|m| {
-                                matches!(m.role, Role::Application { .. }) && m.inbox.is_some()
+                                matches!(m.role, Role::Application { .. })
+                                    && m.inbox.is_some()
+                                    && m.window == window
+                                    && window != 0
                             }))
                         && let Some(target) = self.screen.outputs.get_mut(&output)
                     {
                         target.set_writer(writer);
+                        target.window = window;
                     }
                 }
                 _ => {}
@@ -352,6 +539,39 @@ impl Control {
             }
             return;
         }
+        if sender == self.auth && sender != 0 && kind == ACCOUNT_LOGOUT && attachment.is_none() {
+            let Some([user, generation]) = words(&data) else {
+                return;
+            };
+            let mut found = false;
+            for (&id, session) in &mut processes.sessions {
+                if !matches!(session.owner, Owner::User(uid) if uid == user) {
+                    for member in session
+                        .processes
+                        .values_mut()
+                        .filter(|m| m.identity.user == user)
+                    {
+                        found = true;
+                        member.stop(now);
+                    }
+                    continue;
+                }
+                found = true;
+                if session.state != State::Closing {
+                    let deadline = *session
+                        .logout_at
+                        .get_or_insert(now + Duration::from_secs(300));
+                    let remaining = deadline.saturating_sub(now).as_millis().div_ceil(1000) as u64;
+                    if let Some(control) = &self.desktop_control {
+                        respond(control, LOGOUT_NOTICE, [id, remaining]);
+                    }
+                }
+            }
+            if !found && let Some(provider) = &self.provider {
+                respond(provider, ACCOUNT_CLOSED, [user, generation]);
+            }
+            return;
+        }
         if sender == self.auth {
             if !matches!(kind, AUTH_PENDING | AUTH_RESULT)
                 || attachment.is_some()
@@ -381,40 +601,45 @@ impl Control {
             self.pending = None;
             self.prompted = false;
             self.retry_at = now + Duration::from_secs(1);
-            if user.is_empty() || user.len() > 256 {
+            let Some(identity) = AccountIdentity::decode(user) else {
                 return;
-            }
-            let Ok(user) = from_utf8(user) else { return };
-            if user.trim().is_empty() || user.chars().any(char::is_control) {
-                return;
-            }
+            };
+            let user = identity.user;
             let existing = processes
                 .sessions
-                .iter()
-                .find(|(_, s)| matches!(&s.owner, Owner::User(name) if name == user));
+                .iter_mut()
+                .find(|(_, s)| matches!(&s.owner, Owner::User(name) if *name == user));
             let id = if let Some((&id, session)) = existing {
-                if session.state != State::Locked || session.desktop.is_some() != graphical {
+                if session.state != State::Locked
+                    || session.desktop.is_some() != graphical
+                    || session.logout_at.is_some()
+                {
                     return;
+                }
+                session.identity = Arc::new(identity);
+                if let Some(desktop) = &mut session.desktop {
+                    desktop.policy_changed = true;
+                    desktop.restart_at = Duration::ZERO;
                 }
                 id
             } else {
                 let Some(id) = self.allocate_session() else {
                     return;
                 };
-                if let Err(error) =
-                    processes.create(dispatcher, id, Owner::User(String::from(user)), graphical)
-                {
+                if let Err(error) = processes.create(dispatcher, id, Owner::User(user), graphical) {
                     log!("sessionmgr: could not create session ({error})");
                     return;
                 }
+                processes.sessions.get_mut(&id).unwrap().identity = Arc::new(identity);
                 if !graphical && let Some(terminal) = processes.terminal.clone() {
                     let directory = processes.working_directory.clone();
                     let command = Command {
+                        elevated: None,
                         directory: &directory,
                         arguments: &[],
                         environment: &[],
                     };
-                    let launch = create_context(&terminal, Privileges::empty(), &[], &[])
+                    let launch = create_context(&terminal, Privileges::empty(), &[])
                         .map_err(Into::into)
                         .and_then(|context| {
                             processes.spawn(dispatcher, id, Role::Terminal, context, command)
@@ -448,11 +673,48 @@ impl Control {
         let Some(member) = session.processes.get_mut(&sender) else {
             return;
         };
-        if kind == REGISTER && data.is_empty() && member.inbox.is_none()
+        if kind == MANAGER_READY
+            && member.role == Role::Candidate
+            && data.is_empty()
+            && attachment.is_none()
+            && let Some(control) = &self.desktop_control
+        {
+            let Some(candidate) = session
+                .desktop
+                .as_mut()
+                .and_then(|desktop| desktop.candidate.as_mut())
+                .filter(|candidate| candidate.pid == sender && candidate.expires > now)
+            else {
+                return;
+            };
+            if candidate.reply.is_some()
+                && (session.logout_at.is_some() || !manager_change_allowed(&session.identity))
+            {
+                candidate.expires = now;
+                if let Some(reply) = candidate.reply.take() {
+                    respond(&reply, SET_MANAGER, [SESSION_ACCESS_DENIED]);
+                }
+                member.stop(now);
+                return;
+            }
+            respond(control, ASSIGN_MANAGER, [id, sender]);
+        } else if kind == REGISTER
             && let Some(inbox) = &attachment
             && matches!(inbox.query(), Ok(QueueOwner { pid }) if pid == sender)
         {
-            member.inbox = attachment;
+            if data.is_empty() && member.inbox.is_none() {
+                member.inbox = attachment;
+            } else if let Some([window]) = words(&data) {
+                let allowed = matches!(member.role, Role::Application { .. })
+                    && self.active == Some(id)
+                    && session.state == State::Active
+                    && window != 0
+                    && self.screen.outputs.values().all(|o| o.fullscreen != sender);
+                if respond(inbox, REGISTER, [if allowed { window } else { 0 }]) && allowed {
+                    member.window = window;
+                    member.inbox = attachment;
+                }
+            }
         } else if member.role == Role::Terminal
             && self.active == Some(id)
             && matches!(kind, LOCK | LOGOUT)

@@ -23,6 +23,7 @@ pub const SERVICE_START: u32 = 7;
 pub const SERVICE_STOP: u32 = 8;
 pub const SERVICE_RESTART: u32 = 9;
 pub const SERVICE_INSTALL: u32 = 12;
+pub const SERVICE_IDENTITY_QUERY: u32 = 13;
 pub const SERVICE_INSTALL_FAILED: u64 = 0xc000_0142;
 pub const SERVICE_START_FAILED: u64 = 0xc000_0143;
 pub const SERVICE_DISABLED: u64 = 0xc000_041f;
@@ -66,7 +67,6 @@ pub const DIRECTORY_SESSION: u32 = 8;
 pub const DIRECTORY_DESKTOP: u32 = 9;
 pub const DIRECTORY_DESKTOP_MANAGER: u32 = 10;
 pub const DIRECTORY_LOGIN: u32 = 11;
-pub const DIRECTORY_PRIVATE: u32 = 12;
 
 pub const QUEUE_INIT_INFORMATION: u32 = 101;
 pub const QUEUE_INIT_CONTROL: u32 = 102;
@@ -81,6 +81,7 @@ pub const QUEUE_WINDOW_MANAGER: u32 = 110;
 pub const QUEUE_DESKTOP_CONTROL: u32 = 111;
 pub const QUEUE_LOGIN_DESKTOP: u32 = 112;
 pub const QUEUE_LOGIN: u32 = 113;
+pub const QUEUE_ACCOUNTS: u32 = 114;
 
 pub const OBJECT_MONITOR_MANAGER: u32 = 201;
 pub const OBJECT_PROGRAM: u32 = 202;

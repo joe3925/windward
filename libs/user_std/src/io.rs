@@ -39,11 +39,29 @@ impl Events {
         Ok(())
     }
 
+    pub fn submit(&mut self, key: u64, domain: &IoDomain, op: Operation<'_>) -> Result<(), Error> {
+        if self.pending.iter().any(|&(token, _)| token == key) {
+            return Err(Error::InvalidArgument);
+        }
+        let id = domain.submit(&self.port, op.with_token(key))?;
+        self.pending.push((key, id));
+        Ok(())
+    }
+
     pub fn next(&mut self, timeout: Option<Duration>) -> Result<Option<u64>, Error> {
         Ok(self.completion(timeout)?.map(|event| event.token))
     }
 
     pub fn completion(&mut self, timeout: Option<Duration>) -> Result<Option<Completion>, Error> {
+        self.next_result(timeout)?
+            .map(|(_, completion)| completion)
+            .transpose()
+    }
+
+    pub fn next_result(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(u64, Result<Completion, Error>)>, Error> {
         let raw = if let Some(event) = self.buffered.pop_front() {
             event
         } else {
@@ -59,7 +77,7 @@ impl Events {
             .position(|&pair| pair == (raw.token, raw.request_id))
             .ok_or(Error::InvalidData)?;
         self.pending.swap_remove(index);
-        Ok(Some(unsafe { Completion::from_raw(raw) }?))
+        Ok(Some((raw.token, unsafe { Completion::from_raw(raw) })))
     }
 
     pub fn cancel(&mut self, key: u64) -> Result<(), Error> {

@@ -3,30 +3,39 @@
 extern crate alloc;
 
 mod config;
+mod driver;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use config::{PUBLISH, Restart, Start, Unit, registry};
+use config::{PUBLISH, Restart, Start, Unit, core_service, service_identity};
 use core::fmt::Write;
 use core::str::from_utf8;
 use core::time::Duration;
+use registry_format::SERVICES_ROOT;
 use user_api::Handle;
 use user_api::io::{BlockingQueue, Completion, IoDomain, Operation};
 use user_api::message::{Message, MessageQueue, QueueConfig};
 use user_api::object::{ObjectRights, Principal};
 use user_api::process::{self, Child, ExitReason, Launch, STARTUP_INITIAL};
-use user_api::security::{Privileges, create_context};
+use user_api::security::SecurityContextInfo;
 use user_api::system::monotonic;
 use user_api::user_types::object::QueueOwner;
 use user_rt::{Dispatcher, Startup};
 use user_std::abi::{
     INVALID_ARGUMENT, NO_MEMORY, OK, SERVICE_ADMIN_REQUIRED, SERVICE_DEPENDENCY_FAILED,
-    SERVICE_DISABLED, SERVICE_INSTALL_FAILED, SERVICE_NOT_FOUND, SERVICE_START_FAILED,
+    SERVICE_DISABLED, SERVICE_IDENTITY_QUERY, SERVICE_INSTALL_FAILED, SERVICE_NOT_FOUND,
+    SERVICE_START_FAILED,
 };
-use user_std::ipc::Packet;
+use user_std::ipc::{Packet, words};
 use user_std::log;
 use user_std::object::{Directory, Endpoint};
+use user_std::policy::{ALLOW_DRIVER_INSTALL, ALLOW_SERVICE_INSTALL, Policy};
+use user_std::registry::read_key;
 use user_std::service::{INSTALL, READY, RESTART, Result, SHUTDOWN, START, STATUS, STOP};
+use windward_protocol::session::{
+    ACCOUNT_CLOSED, ACCOUNT_LOGOUT, ADMINISTRATORS, SYSTEM_GROUP, SYSTEM_USER,
+};
 use windward_util::{MAX_SERVICES, validate_services};
 
 user_rt::program_entry!(run);
@@ -161,7 +170,6 @@ struct Manager {
     services: Vec<Service>,
     root: Handle,
     directory: Handle,
-    group: Handle,
     shutdown: bool,
     supervisor: [u8; 8],
     io: BlockingQueue,
@@ -224,12 +232,40 @@ impl Manager {
                     continue;
                 }
                 service.launch_at = None;
-                match Launch::with_context(&service.unit.context)
-                    .bootstrap_queue(dispatcher.queue(BOOTSTRAP)?)
-                    .arguments(&self.supervisor)
-                    .environment(&service.unit.parameters)
-                    .spawn(&mut self.io)
-                {
+                let launch = (|| -> Result<Child> {
+                    let mut launch = Launch::with_context(&service.unit.context)
+                        .image_integrity(&service.unit.integrity)
+                        .bootstrap_queue(dispatcher.queue(BOOTSTRAP)?)
+                        .arguments(&self.supervisor)
+                        .environment(&service.unit.parameters);
+                    let identity;
+                    let (user, groups) = if let Some(user) = service.unit.user {
+                        let mut request = [0; 9];
+                        request[1..].copy_from_slice(&user.to_le_bytes());
+                        identity = service_identity(&request)?;
+                        if identity.user != user {
+                            return Err("service account mismatch".into());
+                        }
+                        launch = launch.user(user, &identity.groups, &[ADMINISTRATORS])?;
+                        (user, identity.groups.as_slice())
+                    } else {
+                        (SYSTEM_USER, &[SYSTEM_GROUP][..])
+                    };
+                    if !service.unit.interfaces.is_empty() {
+                        let policy = Policy::load()?;
+                        let rules = policy.for_user(user, groups)?;
+                        for interface in &service.unit.interfaces {
+                            let name = interface.as_str();
+                            if !rules.allows(&format!("Devices/Interfaces/{name}"))? {
+                                return Err(
+                                    format!("device access denied by policy for {name}").into()
+                                );
+                            }
+                        }
+                    }
+                    Ok(launch.spawn(&mut self.io)?)
+                })();
+                match launch {
                     Ok(child) => {
                         if let Err(error) = dispatcher.on_process(
                             EXIT_BASE + child.id(),
@@ -338,24 +374,23 @@ fn run(startup: Startup<'_>) -> Result<()> {
     if startup.flags & STARTUP_INITIAL == 0 {
         return Err("init requires initial process privileges".into());
     }
-    let definitions = registry()?;
+    let definitions = read_key(SERVICES_ROOT)?;
     let order = validate_services(&definitions, false)?;
     let root = Directory::Root.open(0, PUBLISH)?;
     let directory = root.create_directory(&Directory::Services.name()?)?;
     directory.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
     let init = directory.create_directory(&Directory::Init.name()?)?;
     init.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
-    let group = create_context("init.exe", Privileges::empty(), &[], &[])?;
-    let information =
-        Endpoint::InitInformation.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
-    let control =
-        Endpoint::InitControl.publish(0, Principal::Group(&group), QueueConfig::new(128, 65536))?;
+    let information = Endpoint::InitInformation.publish(
+        0,
+        &[Principal::Everyone],
+        QueueConfig::new(128, 65536),
+    )?;
     let domain = IoDomain::new(0)?;
     let mut manager = Manager {
         services: Vec::with_capacity(MAX_SERVICES),
         root,
         directory,
-        group,
         shutdown: false,
         supervisor: process::id()?.to_le_bytes(),
         io: BlockingQueue::new(&domain)?,
@@ -364,9 +399,75 @@ fn run(startup: Startup<'_>) -> Result<()> {
         manager.register(name, &definitions.sub_keys[name], None)?;
     }
     manager.resolve_services(&definitions, &order, None);
+    let controllers: Vec<_> = manager
+        .services
+        .iter()
+        .map(|service| &service.unit)
+        .filter(|unit| {
+            unit.user.is_none()
+                && (matches!(unit.name.as_str(), "auth" | "sessionmgr")
+                    || unit.administrator
+                    || unit.install_services)
+        })
+        .map(|unit| Principal::Context(&unit.context))
+        .collect();
+    let control = Endpoint::InitControl.publish(0, &controllers, QueueConfig::new(128, 65536))?;
     let mut dispatcher =
         Dispatcher::<Manager>::with_domain(&domain, MAX_SERVICES + EXIT_BASE as usize)?;
     dispatcher.on_message(CONTROL, control, |manager, _, packet| {
+        if packet.kind == ACCOUNT_LOGOUT {
+            if packet.attachment.is_some()
+                || !manager.services.iter().any(|s| {
+                    s.unit.name == "auth"
+                        && s.unit.user.is_none()
+                        && s.active
+                            .as_ref()
+                            .is_some_and(|p| p.child.id() == packet.sender)
+                })
+            {
+                return Ok(());
+            }
+            let Some([user, generation]) = words(&packet.data) else {
+                return Ok(());
+            };
+            if user <= SYSTEM_USER || generation == 0 {
+                return Ok(());
+            }
+            let now = monotonic()?;
+            let mut stopped = true;
+            for index in 0..manager.services.len() {
+                let service = &mut manager.services[index];
+                if service.unit.user == Some(user) {
+                    stopped &= service.active.is_none();
+                    service.stop(now, false);
+                    finish_start(&mut manager.services, index, SERVICE_START_FAILED);
+                }
+            }
+            if stopped && let Ok(auth) = Endpoint::Authenticate.open(0) {
+                let _ = Message::new(ACCOUNT_CLOSED, &packet.data, &[])?.try_send(&auth);
+            }
+            return Ok(());
+        }
+        let permitted = |setting| {
+            Policy::load()
+                .and_then(|policy| {
+                    policy
+                        .for_user(SYSTEM_USER, &[SYSTEM_GROUP])?
+                        .allows(setting)
+                })
+                .unwrap_or(false)
+        };
+        if packet.kind == driver::INSTALL {
+            let allowed = !manager.shutdown
+                && manager.services.iter().any(|s| {
+                    s.unit.name == "sessionmgr"
+                        && s.unit.user.is_none()
+                        && s.active.as_ref().is_some_and(|p| {
+                            p.child.id() == packet.sender && matches!(p.phase, Phase::Ready(_))
+                        })
+                });
+            return driver::request(packet, allowed && permitted(ALLOW_DRIVER_INSTALL));
+        }
         let authorized = manager.services.iter().any(|s| {
             (s.unit.administrator || (packet.kind == INSTALL && s.unit.install_services))
                 && s.active.as_ref().is_some_and(|process| {
@@ -382,7 +483,7 @@ fn run(startup: Startup<'_>) -> Result<()> {
             let Some(reply) = packet.attachment else {
                 return Ok(());
             };
-            let status = if !authorized {
+            let status = if !authorized || !permitted(ALLOW_SERVICE_INSTALL) {
                 SERVICE_ADMIN_REQUIRED
             } else if manager.shutdown {
                 SERVICE_INSTALL_FAILED
@@ -458,6 +559,24 @@ fn run(startup: Startup<'_>) -> Result<()> {
             return Ok(());
         }
         match packet.kind {
+            SERVICE_IDENTITY_QUERY => {
+                let mut identity = 0u64;
+                if let Ok(name) = from_utf8(&packet.data)
+                    && (1..=64).contains(&name.len())
+                    && let Some(service) = manager.services.iter().find(|service| {
+                        service.unit.name.eq_ignore_ascii_case(name)
+                            && (service.unit.user.is_none() || !core_service(name))
+                    })
+                {
+                    identity = service
+                        .unit
+                        .context
+                        .query::<SecurityContextInfo>()?
+                        .identity;
+                }
+                let _ = Message::new(SERVICE_IDENTITY_QUERY, &identity.to_le_bytes(), &[])?
+                    .try_send(&reply);
+            }
             START => {
                 let status = if manager.shutdown {
                     SERVICE_START_FAILED

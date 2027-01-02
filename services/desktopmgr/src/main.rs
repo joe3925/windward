@@ -5,35 +5,45 @@ extern crate alloc;
 mod desktop;
 mod input;
 
-use desktop::{Desktop, MAX_WINDOWS};
+use desktop::damage::Damage;
+use desktop::{Bitmap, Cursor, Desktop, MAX_WINDOWS};
+use embedded_graphics::{
+    mono_font::{MonoTextStyle, ascii::FONT_6X10},
+    pixelcolor::Gray8,
+    prelude::{Drawable, Point},
+    text::{Baseline, Text},
+};
 use input::{Binding, notify, stream};
 
 use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use spin::RelaxStrategy;
 use spin::mutex::Mutex;
 use user_api::io::{BlockingQueue, IoDomain, Operation};
-use user_api::memory::View;
 use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::{ObjectRights, Principal};
 use user_api::system::registry_watch;
-use user_api::user_types::device::display::DisplayMode;
 use user_api::user_types::object::QueueOwner;
 use user_api::{Handle, thread};
 use user_rt::{Dispatcher, Startup, spawn_thread};
+use user_std::graphics::{ImageDesc, Images};
 use user_std::input::{CURSORS, CursorImage, input_notifications};
 use user_std::io::Events;
 use user_std::ipc::{Packet, words};
 use user_std::object::Endpoint;
 use user_std::process::open_process;
-use user_std::service::{Result, Service, ServiceEvent};
+use user_std::service::{Result, Service, ServiceEvent, identity};
 use windward_protocol::display;
 use windward_protocol::session::{
-    ACTIVATE, CLOSE_DESKTOP, CREATE_DESKTOP, DESKTOP_CLOSED, DESKTOP_READY, MAX_DESKTOPS,
+    ACTIVATE, CLOSE_DESKTOP, CREATE_DESKTOP, DESKTOP_CLOSED, DESKTOP_READY, LOGOUT_NOTICE,
+    MAX_DESKTOPS,
 };
-use windward_protocol::window::Bounds;
+use windward_protocol::window::{ASSIGN_MANAGER, Bounds, WindowRole};
 
 user_rt::service_entry!(run);
 
@@ -53,16 +63,28 @@ struct Output {
     token: [u8; 16],
     presentation: Handle,
     frame: Frame,
-    drawn: Vec<Bounds>,
-    view: Option<Arc<View>>,
+    damage: Damage,
+    images: Option<Images>,
+    adapter: Option<Handle>,
+    refresh: u32,
+    stale: [Damage; 2],
+    sequence: u64,
+    pending: bool,
+    placement: Option<(i32, i32)>,
+    scale: u32,
+    transform: u32,
+    logical: Option<ImageDesc>,
+    scratch: Vec<u32>,
+    overlay: Option<Bounds>,
+    requested: Option<Bounds>,
+    layers_pending: bool,
+    layers_disabled: bool,
 }
 
 enum Frame {
     Connecting,
-    Waiting(DisplayMode),
-    Mapping(DisplayMode),
-    Ready(DisplayMode),
-    Presented(DisplayMode),
+    Ready(ImageDesc),
+    Presented(ImageDesc),
 }
 
 struct Yield;
@@ -92,7 +114,11 @@ impl Desktops {
 }
 
 struct DesktopManager {
+    display_domain: IoDomain,
+    next_io: u64,
+    cursors: BTreeMap<u64, Cursor>,
     cursor_image: Arc<CursorImage>,
+    cursor_key: String,
     outputs: BTreeMap<u64, Output>,
     desktops: Arc<Mutex<Desktops, Yield>>,
     io: BlockingQueue,
@@ -122,11 +148,20 @@ fn run(_startup: Startup<'_>, service: Service) -> Result<()> {
     let cursor_image = Arc::new(CursorImage::load("Arrow")?);
     let mut dispatcher = Dispatcher::<DesktopManager>::with_domain(
         &domain,
-        MAX_DESKTOPS + MAX_WINDOWS + WINDOWS as usize,
+        MAX_DESKTOPS + MAX_WINDOWS + WINDOWS as usize + 128,
     )?;
     let replies = MessageQueue::create(QueueConfig::new(128, 8192))?;
-    let control =
-        Endpoint::DesktopControl.publish(0, Principal::Everyone, QueueConfig::new(128, 65536))?;
+    let control = Endpoint::DesktopControl.publish(
+        0,
+        &[Principal::Identity(identity("sessionmgr")?)],
+        QueueConfig::new(128, 65536),
+    )?;
+    for observer in ["display", "auth"] {
+        control.handle().set_access(
+            Principal::Identity(identity(observer)?),
+            ObjectRights::OBSERVE,
+        )?;
+    }
     dispatcher.on_queue(PRESENTATION, replies, DesktopManager::presentation)?;
     dispatcher.on_message(CONTROL, control, DesktopManager::control)?;
     DesktopManager::open_windows(&mut dispatcher, WINDOWS, None)?;
@@ -144,14 +179,9 @@ fn run(_startup: Startup<'_>, service: Service) -> Result<()> {
     })?;
     dispatcher.on_queue(CURSOR_CHANGE, changes, |manager, _, queue| {
         while queue.discard()? {}
-        match CursorImage::load("Arrow") {
+        match CursorImage::load_from(&manager.cursor_key, "Arrow") {
             Ok(image) => {
                 manager.cursor_image = Arc::new(image);
-                for output in manager.outputs.values_mut() {
-                    if let Frame::Presented(mode) = output.frame {
-                        output.frame = Frame::Ready(mode);
-                    }
-                }
             }
             Err(error) => user_std::log!("cursor reload failed: {error}"),
         }
@@ -182,7 +212,11 @@ fn run(_startup: Startup<'_>, service: Service) -> Result<()> {
         Ok(())
     })?;
     dispatcher.spawn(DesktopManager {
+        display_domain: IoDomain::new(32)?,
+        next_io: 1 << 60,
+        cursors: BTreeMap::new(),
         cursor_image,
+        cursor_key: CURSORS.into(),
         outputs: BTreeMap::new(),
         desktops,
         io,
@@ -245,6 +279,9 @@ impl DesktopManager {
             DISPLAY_EXIT => {
                 self.stop_input()?;
                 self.outputs.clear();
+                for desktop in self.desktops.lock().sessions.values_mut() {
+                    desktop.end_direct();
+                }
                 self.input_generation = 0;
                 self.display_pid = pid;
             }
@@ -254,9 +291,7 @@ impl DesktopManager {
                 let sessions = core::mem::take(&mut self.desktops.lock().sessions);
                 for (id, desktop) in sessions {
                     dispatcher.cancel(WINDOWS + id.get())?;
-                    for window in &desktop.windows {
-                        dispatcher.cancel(WINDOW_EXIT + window.pid)?;
-                    }
+                    desktop.cancel_watches(dispatcher)?;
                 }
                 self.manager_pid = pid;
             }
@@ -283,7 +318,12 @@ impl DesktopManager {
         if packet.attachment.is_some()
             || !matches!(
                 packet.kind,
-                CREATE_DESKTOP | CLOSE_DESKTOP | ACTIVATE | display::ACTIVATE_INPUT
+                CREATE_DESKTOP
+                    | CLOSE_DESKTOP
+                    | ACTIVATE
+                    | display::ACTIVATE_INPUT
+                    | LOGOUT_NOTICE
+                    | ASSIGN_MANAGER
             )
         {
             return Ok(());
@@ -295,9 +335,70 @@ impl DesktopManager {
             return Ok(());
         }
         match packet.kind {
-            CREATE_DESKTOP | CLOSE_DESKTOP => {
-                let Some([id]) = words(&packet.data) else {
+            LOGOUT_NOTICE => {
+                if let Some([id, seconds]) = words(&packet.data)
+                    && let Some(id) = NonZeroU64::new(id)
+                    && let Some(desktop) = self.desktops.lock().sessions.get_mut(&id)
+                    && desktop
+                        .notice
+                        .as_ref()
+                        .is_none_or(|(previous, _)| *previous != seconds)
+                {
+                    let mut bitmap = Bitmap {
+                        width: 222,
+                        height: 31,
+                        scale: 2,
+                        pixels: vec![0x202020; 222 * 31],
+                    };
+                    let text = format!(
+                        "Save your work. Sign-out in {}:{:02}",
+                        seconds / 60,
+                        seconds % 60
+                    );
+                    let style = MonoTextStyle::new(&FONT_6X10, Gray8::new(255));
+                    let _ = Text::with_baseline(&text, Point::new(10, 4), style, Baseline::Top)
+                        .draw(&mut bitmap);
+                    let _ = Text::with_baseline(
+                        "Ctrl+Alt+F12 to sign out now",
+                        Point::new(10, 17),
+                        style,
+                        Baseline::Top,
+                    )
+                    .draw(&mut bitmap);
+                    desktop.notice = Some((seconds, Arc::new(bitmap)));
+                    desktop.redraw = true;
+                }
+            }
+            ASSIGN_MANAGER => {
+                let Some([id, pid]) = words(&packet.data) else {
                     return Ok(());
+                };
+                let Some(id) = NonZeroU64::new(id) else {
+                    return Ok(());
+                };
+                let mut desks = self.desktops.lock();
+                if let Some(desktop) = desks.sessions.get_mut(&id)
+                    && desktop.observers.iter().any(|o| o.pid == pid)
+                {
+                    let old = desktop.manager;
+                    desktop.manager = pid;
+                    desktop.windows.retain(|w| {
+                        w.pid != old || !matches!(w.role, WindowRole::Decoration { .. })
+                    });
+                    desktop.sync_surfaces();
+                    drop(desks);
+                    let _ = Message::new(ASSIGN_MANAGER, &packet.data, &[])?.send(&control);
+                }
+            }
+            CREATE_DESKTOP | CLOSE_DESKTOP => {
+                let (id, user) = match (
+                    packet.kind,
+                    words::<2>(&packet.data),
+                    words::<1>(&packet.data),
+                ) {
+                    (CREATE_DESKTOP, Some([id, user]), _) => (id, user),
+                    (CLOSE_DESKTOP, _, Some([id])) => (id, 0),
+                    _ => return Ok(()),
                 };
                 let Some(key) = WINDOWS.checked_add(id) else {
                     return Ok(());
@@ -316,10 +417,9 @@ impl DesktopManager {
                         if full || Self::open_windows(dispatcher, key, Some(session)).is_err() {
                             return Ok(());
                         }
-                        self.desktops
-                            .lock()
-                            .sessions
-                            .insert(session, Desktop::default());
+                        let mut desktop = Desktop::default();
+                        desktop.user = user;
+                        self.desktops.lock().sessions.insert(session, desktop);
                     }
                     DESKTOP_READY
                 } else {
@@ -335,22 +435,36 @@ impl DesktopManager {
                         .retain(|_, output| output.session != Some(session));
                     let desktop = self.desktops.lock().sessions.remove(&session);
                     if let Some(desktop) = desktop {
-                        for window in desktop.windows {
-                            dispatcher.cancel(WINDOW_EXIT + window.pid)?;
-                        }
+                        desktop.cancel_watches(dispatcher)?;
                     }
                     DESKTOP_CLOSED
                 };
-                let _ = Message::new(reply, &packet.data, &[])?.send(&control);
+                let _ = Message::new(reply, &id.to_le_bytes(), &[])?.send(&control);
             }
             display::ACTIVATE_INPUT => {
-                let Some([_, generation, pid, session, fullscreen]) = words(&packet.data) else {
+                let Some([output_id, generation, pid, session, fullscreen, window]) =
+                    words(&packet.data)
+                else {
                     return Ok(());
                 };
                 let session = NonZeroU64::new(session);
                 let Ok(presentation) = Endpoint::DisplayPresentation.open(0) else {
                     return Ok(());
                 };
+                if fullscreen != 0
+                    && !session.is_some_and(|id| {
+                        self.desktops
+                            .lock()
+                            .sessions
+                            .get(&id)
+                            .and_then(|desk| desk.direct.as_ref())
+                            .is_some_and(|d| {
+                                d.owner == fullscreen && d.window == window && d.output == output_id
+                            })
+                    })
+                {
+                    return Ok(());
+                }
                 if (session.is_none() && fullscreen != 0)
                     || session.is_some_and(|id| !self.desktops.lock().sessions.contains_key(&id))
                     || !self.watch_owner(dispatcher, DISPLAY_EXIT, &presentation, pid)?
@@ -359,6 +473,23 @@ impl DesktopManager {
                     return Ok(());
                 }
                 self.stop_input()?;
+                let user = session
+                    .and_then(|id| self.desktops.lock().sessions.get(&id).map(|d| d.user))
+                    .unwrap_or(0);
+                let key = if user == 0 {
+                    String::from(CURSORS)
+                } else {
+                    format!("USERS/{user}/Appearance/Cursors")
+                };
+                if key != self.cursor_key {
+                    registry_watch(&key, dispatcher.queue(CURSOR_CHANGE)?)?;
+                    self.cursor_key = key;
+                    if let Ok(image) = CursorImage::load_from(&self.cursor_key, "Arrow")
+                        .or_else(|_| CursorImage::load("Arrow"))
+                    {
+                        self.cursor_image = Arc::new(image);
+                    }
+                }
                 let token: [u8; 16] = packet.data[..16].try_into()?;
                 let grant = [Grant::queue(dispatcher.queue(PRESENTATION)?.handle())];
                 if Message::new(display::BIND_INPUT, &token, &grant)?
@@ -409,6 +540,12 @@ impl DesktopManager {
                     {
                         self.stop_input()?;
                     }
+                    if let Some(session) = session
+                        && let Some(desktop) = self.desktops.lock().sessions.get_mut(&session)
+                        && desktop.direct.as_ref().is_some_and(|d| d.output == id)
+                    {
+                        desktop.end_direct();
+                    }
                     self.outputs.insert(
                         id,
                         Output {
@@ -417,8 +554,22 @@ impl DesktopManager {
                             token,
                             presentation,
                             frame: Frame::Connecting,
-                            drawn: Vec::new(),
-                            view: None,
+                            damage: Damage::default(),
+                            images: None,
+                            adapter: None,
+                            refresh: 0,
+                            stale: Default::default(),
+                            sequence: 0,
+                            pending: false,
+                            placement: None,
+                            scale: 1000,
+                            transform: 0,
+                            logical: None,
+                            scratch: Vec::new(),
+                            overlay: None,
+                            requested: None,
+                            layers_pending: false,
+                            layers_disabled: false,
                         },
                     );
                 }

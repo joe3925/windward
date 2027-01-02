@@ -7,6 +7,10 @@ use alloc::{string::String, vec::Vec};
 use core::ops::Deref;
 use core::str::{SplitTerminator, from_utf8};
 use user_api::Handle;
+#[cfg(feature = "alloc")]
+pub use user_acl::{AccessEntry, AccessTarget, FileRights, Inheritance, SecurityDescriptor};
+#[cfg(feature = "alloc")]
+pub use user_acl::api::{effective_access, security, set_owner, set_security};
 pub use user_api::user_types::fs::{OpenFlags, OpenFlagsMask};
 use user_api::user_types::fs::{SEEK_CURRENT, SEEK_END};
 use user_api::user_types::status::is_err;

@@ -12,12 +12,18 @@ test = false
 bench = false
 
 [dependencies]
+windward_accounts.workspace = true
+spin = { version = "0.10", default-features = false, features = ["spin_mutex"] }
+registry_format.workspace = true
+zeroize.workspace = true
+windward_protocol.workspace = true
 embedded-graphics = "0.8.2"
 crc32fast = { version = "1", default-features = false }
 fatfs = { package = "starry-fatfs", version = "0.4.1-preview.2", default-features = false, features = ["alloc", "lfn", "unicode"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 toml = { version = "0.9.12", default-features = false, features = ["parse", "serde"] }
 user_api.workspace = true
+user_acl.workspace = true
 user_rt.workspace = true
 user_std = { workspace = true, features = ["alloc"] }
 uuid = { version = "1", default-features = false }

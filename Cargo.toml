@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "apps/windowmgr",
+    "libs/accounts",
     "init",
     "installer",
     "libs/protocol",
@@ -26,11 +28,14 @@ repository = "https://github.com/joe3925/windward"
 publish = false
 
 [workspace.dependencies]
-registry_format = { git = "https://github.com/joe3925/rustOS", rev = "0d312dd1d3559fb0f4a39711f4a6258734e9be4b" }
+windward_accounts = { path = "libs/accounts" }
+zeroize = { version="1.9", default-features=false, features=["alloc"] }
+registry_format = { git = "https://github.com/joe3925/rustOS", rev = "1f663a8170ec4e25150d92743a47388a8b26f628" }
 user_rt = { path = "libs/user_rt" }
 windward_protocol = { path = "libs/protocol" }
 windward_util = { path = "util" }
-user_api = { git = "https://github.com/joe3925/rustOS", rev = "0d312dd1d3559fb0f4a39711f4a6258734e9be4b", default-features = false }
+user_acl = { git = "https://github.com/joe3925/rustOS", rev = "1f663a8170ec4e25150d92743a47388a8b26f628" }
+user_api = { git = "https://github.com/joe3925/rustOS", rev = "1f663a8170ec4e25150d92743a47388a8b26f628", default-features = false }
 user_std_abi = { path = "libs/user_std/abi" }
 user_std = { path = "libs/user_std", default-features = false }
 

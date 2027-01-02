@@ -32,8 +32,17 @@ impl Window {
         if self.reset {
             return;
         }
+        let mut bytes = [0; 8 + Event::SIZE];
+        bytes[..8].copy_from_slice(&self.id.to_le_bytes());
+        bytes[8..].copy_from_slice(&event.to_le_bytes());
+        if event == Event::CloseRequested
+            && let Some(endpoint) = self.buffers.endpoint.as_ref()
+        {
+            let _ = Message::new(window::EVENT, &bytes[8..], &[]).and_then(|m| m.send(endpoint));
+        }
+        let payload = if self.shared { &bytes[..] } else { &bytes[8..] };
         self.reset = matches!(
-            Message::new(window::EVENT, &event.to_le_bytes(), &[])
+            Message::new(window::EVENT, payload, &[])
                 .and_then(|message| message.try_send(&self.events)),
             Err(Error::Syscall(SyscallError::Message(MsgErr::QueueFull, _)))
         );

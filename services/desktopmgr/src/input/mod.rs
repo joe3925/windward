@@ -3,8 +3,8 @@ pub(crate) mod keyboard;
 pub(crate) mod stream;
 
 use self::keyboard::Keyboard;
+use crate::DesktopManager;
 use crate::desktop::Desktop;
-use crate::{DesktopManager, Frame};
 use core::num::NonZeroU64;
 use core::time::Duration;
 use user_api::message::Message;
@@ -13,7 +13,7 @@ use user_api::user_types::status::{MsgErr, SyscallError};
 use user_api::{Error, Handle};
 use user_std::service::Result;
 use windward_protocol::input::EXCLUSIVE_POINTER;
-use windward_protocol::window::Event;
+use windward_protocol::window::{Bounds, Event, WindowRole};
 
 pub(crate) struct Binding {
     pub session: Option<NonZeroU64>,
@@ -24,6 +24,7 @@ pub(crate) struct Binding {
 
 #[derive(Default)]
 pub(crate) struct Seat {
+    pub login_input: Option<(Handle, [u8; 16])>,
     pub keyboard: Keyboard,
     pub pointer: (i32, i32),
     pub pointer_max: (i32, i32),
@@ -36,20 +37,10 @@ pub(crate) struct Seat {
     blocked: [u64; 4],
     masked_keys: [u64; 4],
     masked_buttons: u32,
-    drag: bool,
+    pub drag: Option<u64>,
+    pub interaction: Option<(u64, u8, (i32, i32), Bounds)>,
     motion: Option<(u64, i32, i32)>,
     motion_at: Duration,
-}
-
-impl Seat {
-    fn move_pointer(&mut self, dx: i32, dy: i32) -> bool {
-        let (x, y) = self.pointer;
-        self.pointer = (
-            x.saturating_add(dx).clamp(0, self.pointer_max.0),
-            y.saturating_add(dy).clamp(0, self.pointer_max.1),
-        );
-        self.pointer != (x, y)
-    }
 }
 
 impl Desktop {
@@ -77,10 +68,22 @@ impl Desktop {
             self.windows
                 .iter()
                 .rev()
-                .find(|w| w.pid == self.seat.fullscreen)
+                .find(|w| {
+                    target.is_none_or(|id| id == w.id)
+                        && self.direct.as_ref().is_some_and(|d| d.window == w.id)
+                        && w.pid == self.seat.fullscreen
+                        && !w.minimized
+                        && w.role == WindowRole::Application
+                })
                 .map(|w| w.id)
         } else {
-            target.or_else(|| self.windows.last().map(|w| w.id))
+            target.or_else(|| {
+                self.windows
+                    .iter()
+                    .rev()
+                    .find(|w| !w.minimized && w.role == WindowRole::Application)
+                    .map(|w| w.id)
+            })
         };
         if self.seat.focus == next {
             return;
@@ -94,32 +97,38 @@ impl Desktop {
         }
         self.seat.focus = next;
         self.seat.capture = false;
-        self.seat.drag = false;
+        self.seat.drag = None;
+        self.seat.interaction = None;
         self.seat.keyboard.reset();
         self.seat.blocked = self.seat.state.map_or([0; 4], |state| state.pressed);
         if let Some(id) = next
-            && let Some(index) = self.windows.iter().position(|w| w.id == id)
+            && let Some(window) = self.window(id)
         {
-            let mut window = self.windows.remove(index);
             window.event(Event::FocusGained);
-            self.windows.push(window);
-            self.redraw = true;
         }
+        self.changed();
     }
 
     pub(crate) fn hover(&mut self) {
         let (x, y) = self.seat.pointer;
         let target = if !self.seat.active || self.exclusive() {
             None
-        } else if self.seat.fullscreen != 0 || self.seat.capture || self.seat.drag {
+        } else if self.seat.fullscreen != 0 || self.seat.capture {
             self.seat.focus
+        } else if let Some(id) = self.seat.drag
+            && self.windows.iter().any(|w| w.id == id && !w.minimized)
+        {
+            Some(id)
         } else {
+            self.seat.drag = None;
+            self.seat.interaction = None;
             self.windows
                 .iter()
                 .rev()
                 .find(|window| {
                     let rect = window.bounds;
-                    x >= rect.x
+                    !window.minimized
+                        && x >= rect.x
                         && y >= rect.y
                         && x.abs_diff(rect.x) < rect.width
                         && y.abs_diff(rect.y) < rect.height
@@ -146,7 +155,8 @@ impl Desktop {
         self.seat.motion = None;
         self.seat.keyboard.reset();
         self.seat.capture = false;
-        self.seat.drag = false;
+        self.seat.drag = None;
+        self.seat.interaction = None;
         self.seat.blocked = [0; 4];
         self.seat.state = None;
         if let Some(id) = self.seat.focus
@@ -209,15 +219,8 @@ impl DesktopManager {
             desks.active = None;
             desks.epoch = desks.epoch.wrapping_add(1);
             if let Some(desktop) = desks.desktop_mut(binding.session) {
-                let id = u64::from_le_bytes(binding.token[..8].try_into()?);
-                if let Some(output) = self.outputs.get_mut(&id)
-                    && let Some(view) = &output.view
-                    && desktop.take_cursor(view, &mut output.drawn).is_some()
-                    && let Frame::Presented(mode) = output.frame
-                {
-                    output.frame = Frame::Ready(mode);
-                }
                 desktop.seat.active = false;
+                desktop.seat.fullscreen = 0;
                 desktop.seat.motion = None;
                 desktop.focus(None);
                 desktop.reset();

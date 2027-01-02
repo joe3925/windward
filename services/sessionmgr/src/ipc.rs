@@ -1,7 +1,7 @@
 use crate::Manager;
 use crate::approval::{Approval, Operation, Stage};
 use crate::image::{self, Launch};
-use crate::processes::{Command, DesktopState, Owner, Processes, Role, State, Ticket};
+use crate::processes::{Command, DesktopState, Owner, Processes, Role, Session, State, Ticket};
 use alloc::format;
 use alloc::string::String;
 use core::str::from_utf8;
@@ -23,8 +23,14 @@ use user_std::abi::{
 use user_std::ipc::{Packet, words};
 use user_std::log;
 use user_std::object::Endpoint;
+use user_std::policy::{
+    ALLOW_DRIVER_INSTALL, ALLOW_ELEVATION, ALLOW_LAUNCH, ALLOW_SERVICE_INSTALL, Policy,
+};
 use user_std::service;
-use windward_protocol::session::APPROVAL_REQUEST;
+use windward_protocol::session::{
+    ACCOUNT_CALLER, APPROVAL_REQUEST, AccountIdentity, GroupPrivileges,
+};
+use windward_protocol::window::SET_MANAGER;
 
 pub fn path(bytes: &[u8], base: Option<&str>) -> Option<String> {
     if bytes.is_empty() || bytes.len() > 4096 || bytes.contains(&0) {
@@ -88,6 +94,42 @@ pub fn install(reply: Handle, kind: u32, operation: impl FnOnce() -> u64 + Send 
     }
 }
 
+impl Session {
+    pub fn check_policy(
+        &self,
+        sender: u64,
+        kind: u32,
+        elevated: Option<&AccountIdentity>,
+    ) -> Result<(), u64> {
+        let member = self.processes.get(&sender).ok_or(SESSION_ACCESS_DENIED)?;
+        let policy = Policy::load().map_err(|_| SESSION_UNAVAILABLE)?;
+        let identities = [
+            Some(self.identity.as_ref()),
+            (member.identity.user != self.identity.user).then_some(member.identity.as_ref()),
+            elevated,
+        ];
+        for identity in identities.into_iter().flatten() {
+            let rules = policy
+                .for_user(identity.user, &identity.groups)
+                .map_err(|_| SESSION_ACCESS_DENIED)?;
+            let allowed = match kind {
+                SESSION_LAUNCH => rules.allows(ALLOW_LAUNCH),
+                SESSION_LAUNCH_ELEVATED if rules.allows(ALLOW_LAUNCH).unwrap_or(false) => {
+                    rules.allows(ALLOW_ELEVATION)
+                }
+                SESSION_INSTALL_DRIVER => rules.allows(ALLOW_DRIVER_INSTALL),
+                SERVICE_INSTALL => rules.allows(ALLOW_SERVICE_INSTALL),
+                SET_MANAGER => rules.allows_manager_change(),
+                _ => return Err(SESSION_ACCESS_DENIED),
+            };
+            if !allowed.unwrap_or(false) {
+                return Err(SESSION_ACCESS_DENIED);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Manager {
     pub fn request(
         &mut self,
@@ -108,6 +150,34 @@ impl Manager {
             respond(&reply, kind, [error]);
         };
         let processes = &mut self.processes;
+        if launch_session.is_none() && kind == ACCOUNT_CALLER {
+            if sender != self.controller.auth || sender == 0 {
+                return reject(SESSION_ACCESS_DENIED);
+            }
+            let Some([pid]) = words(&data) else {
+                return reject(INVALID_ARGUMENT);
+            };
+            let Some(&id) = processes.membership.get(&pid) else {
+                return reject(SESSION_ACCESS_DENIED);
+            };
+            let session = &processes.sessions[&id];
+            let Some(member) = session.processes.get(&pid) else {
+                return reject(SESSION_ACCESS_DENIED);
+            };
+            if session.state != State::Active
+                || self.controller.active != Some(id)
+                || member.deadline.is_some()
+            {
+                return reject(SESSION_ACCESS_DENIED);
+            }
+            let elevated = matches!(member.role, Role::Application { elevated: true, .. });
+            respond(
+                &reply,
+                kind,
+                [OK, member.identity.user, u64::from(elevated)],
+            );
+            return;
+        }
         if launch_session.is_none() && kind == SESSION_MEMBER {
             if processes.desktop_pid == 0 || sender != processes.desktop_pid {
                 return reject(SESSION_ACCESS_DENIED);
@@ -171,8 +241,10 @@ impl Manager {
             (
                 Some(_),
                 SESSION_LAUNCH | SESSION_LAUNCH_ELEVATED | SESSION_INSTALL_DRIVER | SERVICE_INSTALL,
-            ) => {
-                if session.state == State::Closing {
+            )
+            | (None, SET_MANAGER) => {
+                if session.state == State::Closing || session.processes[&sender].deadline.is_some()
+                {
                     return reject(SESSION_CLOSING);
                 }
                 if self.controller.shutdown
@@ -182,11 +254,21 @@ impl Manager {
                     return reject(SESSION_ACCESS_DENIED);
                 }
                 let driver = kind == SESSION_INSTALL_DRIVER;
+                if session.logout_at.is_some() && kind != SESSION_LAUNCH {
+                    return reject(SESSION_CLOSING);
+                }
+                if let Err(status) = session.check_policy(sender, kind, None) {
+                    return reject(status);
+                }
                 if (driver || kind == SERVICE_INSTALL)
-                    && !matches!(
-                        session.processes[&sender].role,
-                        Role::Application { elevated: true, .. }
-                    )
+                    && !session.processes[&sender]
+                        .identity
+                        .privileges
+                        .contains(if driver {
+                            GroupPrivileges::INSTALL_DRIVERS
+                        } else {
+                            GroupPrivileges::INSTALL_SERVICES
+                        })
                 {
                     return reject(if driver {
                         SESSION_ACCESS_DENIED
@@ -209,8 +291,15 @@ impl Manager {
                     ) else {
                         return reject(INVALID_ARGUMENT);
                     };
+                    let member = &session.processes[&sender];
+                    let account = if matches!(member.role, Role::Application { elevated: true, .. })
+                    {
+                        0
+                    } else {
+                        member.identity.user
+                    };
                     install(reply, kind, move || {
-                        match service::install(&manifest, &executable) {
+                        match service::install_for(&manifest, &executable, account) {
                             Ok(()) => OK,
                             Err(Error::ServiceAdminRequired) => SERVICE_ADMIN_REQUIRED,
                             Err(Error::InvalidArgument) => INVALID_ARGUMENT,
@@ -222,29 +311,45 @@ impl Manager {
                 if !driver && processes.membership.len() >= processes.limit {
                     return reject(SESSION_BUSY);
                 }
-                let Some((header, mut rest)) = data.split_at_checked(if driver { 8 } else { 16 })
-                else {
-                    return reject(INVALID_ARGUMENT);
-                };
-                let mut fields = [&[][..]; 4];
-                for (dest, size) in fields.iter_mut().zip(header.as_chunks::<4>().0) {
-                    let Some((field, tail)) =
-                        rest.split_at_checked(u32::from_le_bytes(*size) as usize)
+                let (image, detail, arguments, environment) = if kind == SET_MANAGER {
+                    if !session
+                        .desktop
+                        .as_ref()
+                        .is_some_and(|d| d.state == DesktopState::Ready && d.candidate.is_none())
+                    {
+                        return reject(SESSION_BUSY);
+                    }
+                    let Some(path) = path(&data, None).filter(|path| path.ends_with(".exe")) else {
+                        return reject(INVALID_ARGUMENT);
+                    };
+                    (path, String::new(), &[][..], &[][..])
+                } else {
+                    let Some((header, mut rest)) =
+                        data.split_at_checked(if driver { 8 } else { 16 })
                     else {
                         return reject(INVALID_ARGUMENT);
                     };
-                    *dest = field;
-                    rest = tail;
-                }
-                if !rest.is_empty() {
-                    return reject(INVALID_ARGUMENT);
-                }
-                let [image, detail, arguments, environment] = fields;
-                let Some(detail) = path(detail, None) else {
-                    return reject(INVALID_ARGUMENT);
-                };
-                let Some(image) = path(image, (!driver).then_some(detail.as_str())) else {
-                    return reject(INVALID_ARGUMENT);
+                    let mut fields = [&[][..]; 4];
+                    for (dest, size) in fields.iter_mut().zip(header.as_chunks::<4>().0) {
+                        let Some((field, tail)) =
+                            rest.split_at_checked(u32::from_le_bytes(*size) as usize)
+                        else {
+                            return reject(INVALID_ARGUMENT);
+                        };
+                        *dest = field;
+                        rest = tail;
+                    }
+                    if !rest.is_empty() {
+                        return reject(INVALID_ARGUMENT);
+                    }
+                    let [image, detail, arguments, environment] = fields;
+                    let Some(detail) = path(detail, None) else {
+                        return reject(INVALID_ARGUMENT);
+                    };
+                    let Some(image) = path(image, (!driver).then_some(detail.as_str())) else {
+                        return reject(INVALID_ARGUMENT);
+                    };
+                    (image, detail, arguments, environment)
                 };
                 if kind != SESSION_LAUNCH {
                     if self.controller.approval.is_some() {
@@ -267,7 +372,9 @@ impl Manager {
                         return reject(SESSION_UNAVAILABLE);
                     }
                     let token = u64::from_le_bytes(nonce);
-                    let operation = if driver {
+                    let operation = if kind == SET_MANAGER {
+                        Operation::SwitchManager
+                    } else if driver {
                         Operation::InstallDriver { manifest: detail }
                     } else {
                         Operation::Elevate {
@@ -278,7 +385,7 @@ impl Manager {
                     };
                     let header = [token, operation.code(), id, sender].map(u64::to_le_bytes);
                     let mut data = header.as_flattened().to_vec();
-                    data.extend_from_slice(user.as_bytes());
+                    data.extend_from_slice(&user.to_le_bytes());
                     if Message::new(APPROVAL_REQUEST, &data, &[])
                         .and_then(|m| m.try_send(&provider))
                         .is_err()
@@ -297,7 +404,6 @@ impl Manager {
                         token,
                         stage: Stage::Requested(image),
                         desktop: None,
-                        fullscreen: Default::default(),
                         operation,
                     });
                     return;
@@ -323,8 +429,7 @@ impl Manager {
                         return;
                     }
                 };
-                let Ok(context) = create_context(image.path(), Privileges::empty(), &[], &[])
-                else {
+                let Ok(context) = create_context(image.path(), Privileges::empty(), &[]) else {
                     respond(&request.reply, kind, [SESSION_UNAVAILABLE]);
                     return;
                 };
@@ -333,6 +438,7 @@ impl Manager {
                     request,
                     context,
                     Command {
+                        elevated: None,
                         directory: &detail,
                         arguments,
                         environment,

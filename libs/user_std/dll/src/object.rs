@@ -9,14 +9,14 @@ use user_api::user_types::status::is_err;
 use user_api::{Error, Handle};
 use user_std_abi::{
     BUFFER_TOO_SMALL, DIRECTORY_AUTHENTICATION, DIRECTORY_DESKTOP, DIRECTORY_DESKTOP_MANAGER,
-    DIRECTORY_DISPLAY, DIRECTORY_INIT, DIRECTORY_LOGIN, DIRECTORY_PRIVATE, DIRECTORY_ROOT,
-    DIRECTORY_SERVICES, DIRECTORY_SESSION, DIRECTORY_SESSION_MANAGER, DIRECTORY_SESSIONS,
-    INVALID_ARGUMENT, INVALID_DATA, MAX_KNOWN_OBJECT_BYTES, OBJECT_INPUT, OBJECT_MONITOR_MANAGER, OBJECT_NAME,
-    OBJECT_PATH, OBJECT_PROGRAM, OK, OVERFLOW, QUEUE_AUTHENTICATE, QUEUE_DESKTOP_CONTROL,
-    QUEUE_DISPLAY_CONTROL, QUEUE_DISPLAY_INFORMATION, QUEUE_DISPLAY_PRESENTATION,
-    QUEUE_INIT_CONTROL, QUEUE_INIT_INFORMATION, QUEUE_LOGIN, QUEUE_LOGIN_DESKTOP,
-    QUEUE_SESSION_CONTROL, QUEUE_SESSION_INFORMATION, QUEUE_SESSION_LAUNCH, QUEUE_WINDOW_MANAGER,
-    UNSUPPORTED,
+    DIRECTORY_DISPLAY, DIRECTORY_INIT, DIRECTORY_LOGIN, DIRECTORY_ROOT, DIRECTORY_SERVICES,
+    DIRECTORY_SESSION, DIRECTORY_SESSION_MANAGER, DIRECTORY_SESSIONS, INVALID_ARGUMENT,
+    INVALID_DATA, MAX_KNOWN_OBJECT_BYTES, OBJECT_INPUT, OBJECT_MONITOR_MANAGER, OBJECT_NAME,
+    OBJECT_PATH, OBJECT_PROGRAM, OK, OVERFLOW, QUEUE_ACCOUNTS, QUEUE_AUTHENTICATE,
+    QUEUE_DESKTOP_CONTROL, QUEUE_DISPLAY_CONTROL, QUEUE_DISPLAY_INFORMATION,
+    QUEUE_DISPLAY_PRESENTATION, QUEUE_INIT_CONTROL, QUEUE_INIT_INFORMATION, QUEUE_LOGIN,
+    QUEUE_LOGIN_DESKTOP, QUEUE_SESSION_CONTROL, QUEUE_SESSION_INFORMATION, QUEUE_SESSION_LAUNCH,
+    QUEUE_WINDOW_MANAGER, UNSUPPORTED,
 };
 
 pub(super) fn borrow(raw: &u64) -> Result<&Handle, Error> {
@@ -55,21 +55,6 @@ impl ObjectPath {
             DIRECTORY_SERVICES => (ObjectTag::Directory, DIRECTORY_ROOT, "Services"),
             DIRECTORY_INIT => (ObjectTag::Directory, DIRECTORY_SERVICES, "Init"),
             DIRECTORY_LOGIN => (ObjectTag::Directory, DIRECTORY_SERVICES, "Login"),
-            DIRECTORY_PRIVATE if part == OBJECT_NAME => (ObjectTag::Directory, 0, "Private"),
-            DIRECTORY_PRIVATE => {
-                let parent = u32::try_from(scope).map_err(|_| INVALID_ARGUMENT)?;
-                if !matches!(
-                    parent,
-                    DIRECTORY_AUTHENTICATION
-                        | DIRECTORY_DISPLAY
-                        | DIRECTORY_DESKTOP_MANAGER
-                        | DIRECTORY_LOGIN
-                        | DIRECTORY_SESSION_MANAGER
-                ) {
-                    return Err(INVALID_ARGUMENT);
-                }
-                (ObjectTag::Directory, parent, "Private")
-            }
             DIRECTORY_AUTHENTICATION => {
                 (ObjectTag::Directory, DIRECTORY_SERVICES, "Authentication")
             }
@@ -93,6 +78,7 @@ impl ObjectPath {
             QUEUE_INIT_INFORMATION => (ObjectTag::Queue, DIRECTORY_INIT, "Information"),
             QUEUE_INIT_CONTROL => (ObjectTag::Queue, DIRECTORY_INIT, "Control"),
             QUEUE_AUTHENTICATE => (ObjectTag::Queue, DIRECTORY_AUTHENTICATION, "Authenticate"),
+            QUEUE_ACCOUNTS => (ObjectTag::Queue, DIRECTORY_AUTHENTICATION, "Accounts"),
             QUEUE_LOGIN => (ObjectTag::Queue, DIRECTORY_LOGIN, "Inbox"),
             QUEUE_SESSION_LAUNCH => (ObjectTag::Queue, DIRECTORY_SESSION, "Launch"),
             QUEUE_SESSION_INFORMATION => {
@@ -123,18 +109,7 @@ impl ObjectPath {
             _ => return Err(UNSUPPORTED),
         };
         if parent != 0 && part == OBJECT_PATH {
-            if matches!(
-                id,
-                QUEUE_DISPLAY_CONTROL
-                    | QUEUE_DESKTOP_CONTROL
-                    | QUEUE_LOGIN_DESKTOP
-                    | QUEUE_AUTHENTICATE
-                    | QUEUE_LOGIN
-            ) {
-                self.resolve(DIRECTORY_PRIVATE, parent.into(), part)?;
-            } else {
-                self.resolve(parent, scope, part)?;
-            }
+            self.resolve(parent, scope, part)?;
         }
         write!(self, r"\{name}").map_err(|_| OVERFLOW)?;
         Ok(tag)
@@ -200,7 +175,9 @@ unsafe extern "C" fn known_object_open(id: u32, scope: u64, rights: u64, out: *m
 pub(super) fn open(id: u32, scope: u64, rights: ObjectRights) -> Result<Handle, u64> {
     let mut buffer = ObjectPath::EMPTY;
     let (tag, path) = buffer.lookup(id, scope, OBJECT_PATH)?;
-    if tag == ObjectTag::Queue && rights != ObjectRights::SUBMIT {
+    if tag == ObjectTag::Queue
+        && (rights.is_empty() || !(ObjectRights::OBSERVE | ObjectRights::SUBMIT).contains(rights))
+    {
         return Err(INVALID_ARGUMENT);
     }
     Handle::open(path, tag, rights).map_err(status)

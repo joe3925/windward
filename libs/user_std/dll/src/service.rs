@@ -36,7 +36,11 @@ unsafe extern "C" fn service_open(
         }
         borrow(&bootstrap).map_err(status)?;
         let supervisor_pid = u64::from_le_bytes(unsafe { arguments.cast::<[u8; 8]>().read() });
-        let supervisor = open(OBJECT_PROGRAM, supervisor_pid, ObjectRights::WAIT)?;
+        let supervisor = open(
+            OBJECT_PROGRAM,
+            supervisor_pid,
+            ObjectRights::OBSERVE | ObjectRights::WAIT,
+        )?;
         let inbox = unsafe { sys_create_mq(&QueueConfig::new(16, 4096), layout) };
         if is_err(inbox) {
             return Err(inbox);
@@ -69,7 +73,25 @@ unsafe extern "C" fn service_install(
     executable: *const c_char,
     executable_len: usize,
 ) -> u64 {
-    let mut paths = [0u8; 8193];
+    unsafe { service_install_for(manifest, manifest_len, executable, executable_len, 0) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn service_install_for(
+    manifest: *const c_char,
+    manifest_len: usize,
+    executable: *const c_char,
+    executable_len: usize,
+    user: u64,
+) -> u64 {
+    let mut data = [0u8; 9 + 8193];
+    let prefix = if user == 0 {
+        0
+    } else {
+        data[1..9].copy_from_slice(&user.to_le_bytes());
+        9
+    };
+    let paths = &mut data[prefix..];
     for (pointer, len, offset) in [
         (manifest, manifest_len, 0),
         (executable, executable_len, manifest_len.saturating_add(1)),
@@ -83,8 +105,11 @@ unsafe extern "C" fn service_install(
         }
         paths[offset..offset + len].copy_from_slice(input);
     }
-    let data = &paths[..manifest_len + 1 + executable_len];
-    request(SERVICE_INSTALL, data).unwrap_or_else(|error| error)
+    request(
+        SERVICE_INSTALL,
+        &data[..prefix + manifest_len + 1 + executable_len],
+    )
+    .unwrap_or_else(|error| error)
 }
 
 #[unsafe(no_mangle)]
@@ -109,6 +134,7 @@ fn request(kind: u32, data: &[u8]) -> Result<u64, u64> {
         Ok(target) => target,
         Err(code)
             if kind == SERVICE_INSTALL
+                && data.first() != Some(&0)
                 && matches!(
                     SyscallError::decode(code),
                     Some(SyscallError::Common(CommonErr::AccessDenied, _))

@@ -1,5 +1,6 @@
 type = "service"
 name = "desktopmgr"
+user = "System"
 image = "desktopmgr.exe"
 start = "automatic"
 restart = "always"

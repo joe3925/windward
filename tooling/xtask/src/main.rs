@@ -2,9 +2,11 @@ mod image;
 mod installer;
 
 use object::Architecture;
+use registry_format::storage::Hive;
 use registry_format::{
-    Key, Registry, RegistrySnapshot, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS, WAL_PATH,
-    encode_frame, recover,
+    IMAGE_CHECKSUM, Key, LEGACY_SNAPSHOTS, LEGACY_WAL_PATH, Registry, RegistrySnapshot,
+    SCHEMA_VERSION, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS, WAL_PATH, encode_frame,
+    image_checksum, recover,
 };
 use std::collections::BTreeSet;
 use std::env::args_os;
@@ -16,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use user_api::user_types::device::display::MONITOR_INTERFACE;
 use windward_util::{
-    MAX_IMAGE, MAX_MANIFEST, image_name, parse, set_values, validate_image, validate_services,
+    MAX_IMAGE, MAX_MANIFEST, image_name, parse, service_binding, set_values, validate_image,
+    validate_services,
 };
 
 fn read_optional(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -141,23 +144,46 @@ fn apply_services(
                 .expect("invalid registry path"),
         )
     };
-    let snapshots = SNAPSHOTS.map(path);
+    let (snapshots, wal_path) = if !matches!(mode, Mode::Seed(_))
+        && !path(SNAPSHOTS[0]).try_exists()?
+        && !path(SNAPSHOTS[1]).try_exists()?
+        && !path(WAL_PATH).try_exists()?
+    {
+        (LEGACY_SNAPSHOTS.map(path), LEGACY_WAL_PATH)
+    } else {
+        (SNAPSHOTS.map(path), WAL_PATH)
+    };
     let first = read_optional(&snapshots[0])?;
     let second = read_optional(&snapshots[1])?;
-    let wal = read_optional(&path(WAL_PATH))?;
+    let wal = read_optional(&path(wal_path))?;
     let mut recovered = recover([&first, &second], &wal)
         .map_err(|error| format!("cannot recover registry under {} ({error})", root.display()))?;
+    let mut hives = [("SETTINGS", Hive::Settings), ("POLICY", Hive::Policy)].map(|(name, kind)| {
+        let mut hive = Registry {
+            schema_version: SCHEMA_VERSION,
+            ..Registry::default()
+        };
+        hive.root.insert(name.into(), Key::default());
+        (name, kind, hive)
+    });
     let mut updated = Vec::new();
     for entry in registry {
-        set_values(
-            registry_key(&mut recovered.registry, &entry.path)?,
-            entry.values,
-        )?;
+        let name = entry.path.split(['/', '\\']).next().unwrap_or_default();
+        let hive = if name == "SYSTEM" {
+            &mut recovered.registry
+        } else {
+            &mut hives
+                .iter_mut()
+                .find(|(key, _, _)| *key == name)
+                .ok_or_else(|| format!("unknown installation registry hive {name}"))?
+                .2
+        };
+        set_values(registry_key(hive, &entry.path)?, entry.values)?;
         updated.push(entry.path);
     }
     let services = registry_key(&mut recovered.registry, SERVICES_ROOT)?;
 
-    let mut copies = Vec::new();
+    let mut images = Vec::new();
     let mut seen = BTreeSet::new();
     for Service {
         name,
@@ -168,12 +194,9 @@ fn apply_services(
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(format!("duplicate service manifest for {name}").into());
         }
-        if let Some(exe) = executable {
-            copies.push((exe, image_name(&key)?.to_owned()));
-        }
         let Some(service) = services.sub_keys.get_mut(&name) else {
             services.sub_keys.insert(name.clone(), key);
-            updated.push(name);
+            images.push((name, executable, None));
             continue;
         };
         if mode != Mode::Register
@@ -182,7 +205,11 @@ fn apply_services(
         {
             return Err(format!("{SERVICES_ROOT}/{name} is already in use").into());
         }
-        let original = service.clone();
+        let previous = service
+            .values
+            .contains_key(IMAGE_CHECKSUM)
+            .then(|| service_binding(&name, service));
+        images.push((name.clone(), executable, previous));
         service.sub_keys.remove("Peers");
         if let Some(devices) = service.sub_keys.get_mut("Devices")
             && let Some(rights) = devices.values.remove("1")
@@ -218,9 +245,6 @@ fn apply_services(
                 current.values.entry(id).or_insert(value);
             }
         }
-        if service != &original {
-            updated.push(name);
-        }
     }
     validate_services(services, true)?;
 
@@ -240,13 +264,18 @@ fn apply_services(
         Ok(())
     };
     let result = (|| -> Result<(), Box<dyn Error>> {
+        let services = registry_key(&mut recovered.registry, SERVICES_ROOT)?;
         let destination = if system.join("Services").is_dir() && !system.join("services").is_dir() {
             system.join("Services")
         } else {
             system.join("services")
         };
-        for (source, filename) in copies {
-            let bytes = read_limited(&source, MAX_IMAGE)?;
+        for (name, executable, previous) in images {
+            let service = services.sub_keys.get_mut(&name).unwrap();
+            let filename = image_name(service)?.to_owned();
+            let exe = destination.join(&filename);
+            let source = executable.as_deref().unwrap_or(&exe);
+            let bytes = read_limited(source, MAX_IMAGE)?;
             let machine = validate_image(&bytes)
                 .map_err(|error| format!("invalid executable {} ({error})", source.display()))?;
             if let Mode::Seed(expected) = mode
@@ -258,8 +287,20 @@ fn apply_services(
                 )
                 .into());
             }
+            if let Some(binding) = previous
+                && service.checksum() != Some(image_checksum(&binding, &bytes))
+            {
+                return Err(format!("service checksum mismatch for {name}").into());
+            }
+            let binding = service_binding(&name, service);
+            if previous != Some(binding) {
+                service.set_checksum(image_checksum(&binding, &bytes));
+                updated.push(name);
+            }
+            if executable.is_none() {
+                continue;
+            }
             create_dir_all(&destination)?;
-            let exe = destination.join(&filename);
             if mode == Mode::Register
                 && exe.try_exists()?
                 && read_limited(&exe, MAX_IMAGE)? == bytes
@@ -275,6 +316,18 @@ fn apply_services(
                 }
             }
             write(&exe, &bytes)?;
+        }
+        if matches!(mode, Mode::Seed(_)) {
+            create_dir_all(system.join("registry/Users"))?;
+            for (name, kind, hive) in hives {
+                create_dir_all(path(&kind.directory()))?;
+                let snapshot = RegistrySnapshot {
+                    registry: Some(hive),
+                };
+                let bytes = encode_frame(SNAPSHOT_VERSION, 0, &snapshot)
+                    .map_err(|error| format!("cannot encode {name} hive ({error})"))?;
+                write(&path(&kind.files()[0]), &bytes)?;
+            }
         }
         if !updated.is_empty() {
             let sequence = recovered

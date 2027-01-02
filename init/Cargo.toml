@@ -12,11 +12,13 @@ test = false
 bench = false
 
 [dependencies]
+driver_package = { git = "https://github.com/joe3925/rustOS", rev = "1f663a8170ec4e25150d92743a47388a8b26f628" }
 registry_format.workspace = true
 user_api.workspace = true
 user_rt.workspace = true
 user_std = { workspace = true, features = ["alloc"] }
 windward_util.workspace = true
+windward_protocol.workspace = true
 
 [lints]
 workspace = true

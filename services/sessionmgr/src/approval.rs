@@ -9,10 +9,10 @@ use alloc::vec::Vec;
 use core::mem;
 use core::time::Duration;
 use spin::Mutex;
-use user_api::message::Message;
+use user_api::io::IoDomain;
+use user_api::message::{Grant, Message, MessageQueue, QueueConfig};
 use user_api::object::ObjectRights;
 use user_api::security::{Privileges, create_context, create_image_context};
-use user_api::system::driver_install;
 use user_api::user_types::message::MAX_MESSAGE_BYTES;
 use user_api::user_types::object::{ProgramInfo, QueueOwner};
 use user_api::user_types::status::{
@@ -24,11 +24,14 @@ use user_std::abi::{
     ALREADY_INITIALIZED, INVALID_ARGUMENT, INVALID_DATA, NO_MEMORY, OK, SESSION_ACCESS_DENIED,
     SESSION_BUSY, SESSION_UNAVAILABLE,
 };
-use user_std::ipc::words;
+use user_std::io::Events;
+use user_std::ipc::{Packet, words};
 use user_std::object::Endpoint;
+use user_std::service;
 use windward_protocol::session::{
-    APPROVAL_CANCEL, APPROVAL_CHALLENGE, APPROVAL_DECISION, APPROVAL_PRESENT, APPROVAL_READY,
-    CONSENT, CREDENTIALS, ELEVATE_PROCESS, INSTALL_DRIVER,
+    ADMINISTRATORS, APPROVAL_CANCEL, APPROVAL_CHALLENGE, APPROVAL_DECISION, APPROVAL_PRESENT,
+    APPROVAL_READY, AccountIdentity, CONSENT, CREDENTIALS, ELEVATE_PROCESS, INSTALL_DRIVER,
+    SWITCH_MANAGER,
 };
 
 pub struct Approval {
@@ -38,11 +41,11 @@ pub struct Approval {
     pub token: u64,
     pub stage: Stage,
     pub desktop: Option<u64>,
-    pub fullscreen: Vec<(u64, u64)>,
     pub operation: Operation,
 }
 
 pub enum Operation {
+    SwitchManager,
     Elevate {
         directory: String,
         arguments: Vec<u8>,
@@ -56,6 +59,7 @@ pub enum Operation {
 impl Operation {
     pub fn code(&self) -> u64 {
         match self {
+            Self::SwitchManager => SWITCH_MANAGER,
             Self::Elevate { .. } => ELEVATE_PROCESS,
             Self::InstallDriver { .. } => INSTALL_DRIVER,
         }
@@ -68,13 +72,15 @@ impl Operation {
                 arguments,
                 ..
             } => (directory, arguments),
+            Self::SwitchManager => ("", &[]),
             Self::InstallDriver { manifest } => (manifest, &[]),
         }
     }
 }
 
 enum Approved {
-    Launch(Handle),
+    SwitchManager,
+    Launch(Handle, AccountIdentity),
     InstallDriver,
 }
 
@@ -136,7 +142,7 @@ impl Approval {
         let member = processes
             .sessions
             .get(&request.session)
-            .filter(|s| s.state == State::Active)
+            .filter(|s| s.state == State::Active && s.logout_at.is_none())
             .and_then(|s| s.processes.get(&request.sender))
             .ok_or(SESSION_ACCESS_DENIED)?;
         let info = member
@@ -144,7 +150,8 @@ impl Approval {
             .handle()
             .query::<ProgramInfo>()
             .map_err(|_| SESSION_ACCESS_DENIED)?;
-        if processes.membership.get(&request.sender) != Some(&request.session)
+        if member.deadline.is_some()
+            || processes.membership.get(&request.sender) != Some(&request.session)
             || info.pid != request.sender
             || info.managed_threads == 0
             || !matches!(request.reply.query(), Ok(QueueOwner { pid }) if pid == request.sender)
@@ -178,7 +185,13 @@ impl Control {
             }
             pending.validate(processes)?;
             let response = packet.and_then(|(kind, data)| {
-                let [token, action, value] = words(data)?;
+                let (header, trailing) = data.split_at_checked(24)?;
+                let [token, action, value] = words(header)?;
+                if !trailing.is_empty()
+                    && !(kind == APPROVAL_DECISION && operation == ELEVATE_PROCESS && value == OK)
+                {
+                    return None;
+                }
                 (token == pending.token && action == operation).then_some((kind, value))
             });
             if let Some((APPROVAL_DECISION, status)) = response
@@ -205,9 +218,28 @@ impl Control {
                 if operation == ELEVATE_PROCESS && processes.membership.len() >= processes.limit {
                     return Err(SESSION_BUSY);
                 }
-                let privileges = Privileges::ELEVATED_REGISTRY;
+                let identity = if operation == ELEVATE_PROCESS {
+                    Some(
+                        packet
+                            .and_then(|(_, data)| data.get(24..))
+                            .and_then(AccountIdentity::decode)
+                            .filter(|identity| identity.groups.contains(&ADMINISTRATORS))
+                            .ok_or(SESSION_ACCESS_DENIED)?,
+                    )
+                } else {
+                    None
+                };
+                processes.sessions[&pending.request.session].check_policy(
+                    pending.request.sender,
+                    pending.request.kind,
+                    identity.as_ref(),
+                )?;
+                if operation == SWITCH_MANAGER {
+                    return Ok(Some(Approved::SwitchManager));
+                }
+                let privileges = Privileges::empty();
                 let context = match target {
-                    Target::File(path) => create_context(path, privileges, &[], &[]),
+                    Target::File(path) => create_context(path, privileges, &[]),
                     Target::Snapshot(image) => {
                         let libraries = image
                             .libraries
@@ -220,7 +252,8 @@ impl Control {
                 }
                 .map_err(|_| SESSION_ACCESS_DENIED)?;
                 pending.validate(processes)?;
-                return Ok(Some(Approved::Launch(context)));
+                let identity = identity.ok_or(SESSION_ACCESS_DENIED)?;
+                return Ok(Some(Approved::Launch(context, identity)));
             }
             match &mut pending.stage {
                 Stage::Closing { desktop, status } => {
@@ -237,9 +270,16 @@ impl Control {
                         return Err(SESSION_UNAVAILABLE);
                     }
                     let path = mem::take(path);
+                    if operation == SWITCH_MANAGER {
+                        pending.stage = Stage::Preparing {
+                            method,
+                            result: Arc::new(Mutex::new(Some(Ok(Target::File(path))))),
+                        };
+                        return Ok(None);
+                    }
                     let manifest = match &pending.operation {
                         Operation::InstallDriver { manifest } => Some(manifest.clone()),
-                        Operation::Elevate { .. } => None,
+                        Operation::Elevate { .. } | Operation::SwitchManager => None,
                     };
                     let result = Arc::new(Mutex::new(None));
                     let output = Arc::downgrade(&result);
@@ -325,13 +365,6 @@ impl Control {
                         }
                         Presentation::Waiting => {
                             if response == Some((APPROVAL_READY, id)) {
-                                pending.fullscreen.extend(
-                                    self.screen
-                                        .outputs
-                                        .iter()
-                                        .filter(|(_, output)| output.fullscreen != 0)
-                                        .map(|(&id, output)| (id, output.fullscreen)),
-                                );
                                 *presentation = Presentation::Ready;
                             }
                             return Ok(None);
@@ -383,16 +416,6 @@ impl Control {
                 && original.state == State::Active
             {
                 self.screen.select(processes.desktop_pid, self.active);
-                for (output, writer) in pending.fullscreen.drain(..) {
-                    if original
-                        .processes
-                        .get(&writer)
-                        .is_some_and(|m| m.inbox.is_some())
-                        && let Some(output) = self.screen.outputs.get_mut(&output)
-                    {
-                        output.set_writer(writer);
-                    }
-                }
                 if let Err(status) = result
                     && !self.screen.cleared()
                 {
@@ -407,7 +430,23 @@ impl Control {
         }
         match (result, pending.operation, pending.stage) {
             (
-                Ok(Some(Approved::Launch(context))),
+                Ok(Some(Approved::SwitchManager)),
+                Operation::SwitchManager,
+                Stage::Protected {
+                    target: Target::File(path),
+                    ..
+                },
+            ) => {
+                let _ = processes.start_manager(
+                    dispatcher,
+                    pending.request.session,
+                    path,
+                    Some(pending.request.reply),
+                    now,
+                );
+            }
+            (
+                Ok(Some(Approved::Launch(context, identity))),
                 Operation::Elevate {
                     directory,
                     arguments,
@@ -416,6 +455,7 @@ impl Control {
                 _,
             ) => {
                 let command = Command {
+                    elevated: Some(identity),
                     directory: &directory,
                     arguments: &arguments,
                     environment: &environment,
@@ -431,7 +471,29 @@ impl Control {
                 },
             ) => {
                 install(pending.request.reply, pending.request.kind, move || {
-                    driver_install(&package).map_or_else(|error| approval_error(&error), |_| OK)
+                    let result = (|| -> service::Result<u64> {
+                        let init = Endpoint::InitControl.open(0)?;
+                        let owner = init.query::<QueueOwner>()?.pid;
+                        let mut reply = MessageQueue::create(QueueConfig::new(2, 1024))?;
+                        let mut events = Events::new(&IoDomain::new(0)?, 1)?;
+                        events.queue(1, &reply)?;
+                        Message::new(
+                            pending.request.kind,
+                            &package,
+                            &[Grant::queue(reply.handle())],
+                        )?
+                        .try_send(&init)?;
+                        if events.next(Some(Duration::from_secs(60)))? == Some(1)
+                            && let Some(response) = Packet::receive(&mut reply)?
+                            && response.sender == owner
+                            && response.kind == pending.request.kind
+                            && let Some([status]) = words(&response.data)
+                        {
+                            return Ok(status);
+                        }
+                        Ok(SESSION_UNAVAILABLE)
+                    })();
+                    result.unwrap_or(SESSION_UNAVAILABLE)
                 });
             }
             (Err(status), _, _) => {

@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use std::env::{consts::ARCH, var_os};
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{copy, create_dir_all, read_dir, read_to_string};
+use std::fs::{copy, create_dir_all, read_dir, read_to_string, write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir_in;
 use toml::from_str;
+use user_acl::{FileRights, SecurityDescriptor};
+use windward_protocol::session::{SYSTEM_GROUP, SYSTEM_USER};
 use windward_util::{Parameter, image_name};
 
 const USAGE: &str = "cargo xtask installer [--arch x86_64|aarch64] [--manifest FILE] [--output FILE.img|FILE.vhdx] [--debug] [--offline]";
@@ -115,6 +117,10 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             "installer",
             "--bin",
             "installer",
+            "-p",
+            "windowmgr",
+            "--bin",
+            "windowmgr",
         ]);
     if let Some(llvm) = var_os("WINDWARD_LLVM_BIN")
         && var_os("CLANG").is_none()
@@ -191,12 +197,21 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             copy(entry.path(), assets.join(entry.file_name()))?;
         }
     }
-    for binary in ["installer.exe", "init.exe"] {
+    for binary in ["installer.exe", "init.exe", "windowmgr.exe"] {
         copy(bin.join(binary), system.join(binary))?;
     }
     create_dir_all(system.join("lib"))?;
     copy(bin.join("user_std.dll"), system.join("lib/user_std.dll"))?;
     apply_services(stage, services, Mode::Seed(machine), installation.registry)?;
+    let mut system = SecurityDescriptor::new(SYSTEM_USER);
+    system.inherit = false;
+    system.allow_group(SYSTEM_GROUP, FileRights::FULL_CONTROL);
+    let mut metadata = Vec::new();
+    system
+        .append_record("", &mut metadata)
+        .ok_or("invalid installer root permissions")?;
+    create_dir_all(stage.join("$VFS"))?;
+    write(stage.join("$VFS/Metadata"), metadata)?;
     image::write(stage, &output, &apps)?;
     println!("Created Windward {arch} installer at {}", output.display());
     Ok(())

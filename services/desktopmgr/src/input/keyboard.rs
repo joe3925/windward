@@ -1,5 +1,7 @@
 use core::time::Duration;
-use windward_protocol::window::{ALT, CAPS_LOCK, CTRL, META, NUM_LOCK, SCROLL_LOCK, SHIFT};
+use windward_protocol::window::{
+    ALT, CAPS_LOCK, CTRL, META, NUM_LOCK, SCROLL_LOCK, SHIFT, key_text,
+};
 
 const REPEAT_DELAY: Duration = Duration::from_millis(500);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(33);
@@ -94,41 +96,6 @@ impl Keyboard {
     }
 
     fn text(&self, usage: u16) -> Option<char> {
-        let shift = self.modifiers() & SHIFT != 0;
-        let byte = match usage {
-            0x04..=0x1d => {
-                let upper = shift ^ (self.locks & CAPS_LOCK != 0);
-                let first = if upper { b'A' } else { b'a' };
-                first + (usage - 0x04) as u8
-            }
-            0x1e..=0x27 => {
-                let digits = if shift { b"!@#$%^&*()" } else { b"1234567890" };
-                digits[usize::from(usage - 0x1e)]
-            }
-            0x28 | 0x58 => b'\n',
-            0x2b => b'\t',
-            0x2c..=0x38 => {
-                let symbols = if shift {
-                    b" _+{}|~:\"~<>?"
-                } else {
-                    b" -=[]\\#;'`,./"
-                };
-                symbols[usize::from(usage - 0x2c)]
-            }
-            0x54..=0x57 => b"/*-+"[usize::from(usage - 0x54)],
-            0x59..=0x63 if (self.locks & NUM_LOCK != 0) ^ shift => {
-                b"1234567890."[usize::from(usage - 0x59)]
-            }
-            0x64 => {
-                if shift {
-                    b'|'
-                } else {
-                    b'\\'
-                }
-            }
-            0x67 => b'=',
-            _ => return None,
-        };
-        Some(char::from(byte))
+        key_text(usage, self.modifiers())
     }
 }

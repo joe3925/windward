@@ -1,0 +1,21 @@
+[package]
+name = "windowmgr"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "windowmgr"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+user_api.workspace = true
+user_rt.workspace = true
+user_std = { workspace = true, features = ["alloc"] }
+windward_protocol.workspace = true
+
+[lints]
+workspace = true

@@ -6,6 +6,16 @@ compile_error!("user_std requires a Leeward target with the -std suffix");
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
+pub mod accounts;
+#[cfg(feature = "alloc")]
+pub mod graphics;
+#[cfg(feature = "alloc")]
+pub mod groups;
+#[cfg(feature = "alloc")]
+pub mod policy;
+#[cfg(feature = "alloc")]
+pub mod registry;
 pub mod exception;
 pub mod filesystem;
 pub mod heap;

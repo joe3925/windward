@@ -2,6 +2,7 @@
 #![cfg_attr(any(leeward, target_os = "leeward"), feature(thread_local))]
 
 #[cfg(any(leeward, target_os = "leeward"))]
+#[cfg(any(leeward, target_os = "leeward"))]
 mod exception;
 #[cfg(any(leeward, target_os = "leeward"))]
 mod file;
